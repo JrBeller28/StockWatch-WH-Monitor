@@ -2,175 +2,209 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { executeAiToolCall, type AiQueryableStore } from './aiTools';
 
-const sampleStore: AiQueryableStore = {
-  branchHealth: [
+const MOCK_STORE: AiQueryableStore = {
+  botInfo: {
+    lastUpdated: '2026-12-08 09:06:37 WIB',
+    totalRows: 508,
+    totalCols: 25,
+    sourceLabel: 'IM_IP',
+    mts2PulledAt: '2026-12-07 05:11:24',
+    mts2Period: '07 Dec 2026',
+    mts2TotalRows: 2,
+    dataLedgerDate: '2025-07-01',
+    dataLedgerPulledAt: '2026-12-08 02:04:18',
+    dataLedgerTotalRows: 1,
+    tarikanPulledAt: '2026-12-08',
+    tarikanTotalRows: 1,
+    out1TotalRows: 1,
+    pokTotalRows: 1,
+    imIpPulledAt: '2026-12-08',
+    imIpTotalRows: 1,
+    imPulledAt: '2026-12-08',
+    imTotalRows: 1,
+    coDateRange: '2026-03-13',
+    coTotalRows: 1,
+    mmrParamRange: '01-Dec-2026 - 07-Dec-2026',
+    mmrTotalRows: 1,
+    masterProdukTotalRows: 1,
+  },
+  areaOverview: [
     {
-      branch: 'Jakarta',
-      hasAccessories: true,
-      hasRawMaterial: true,
-      hasManufacturing: false,
-      totalSku: 3,
-      matchedSku: 1,
-      discrepancySku: 2,
-      discrepancyAccessories: 1,
-      discrepancyRawMaterial: 1,
-      discrepancyManufacturing: 0,
-      surplusSku: 1,
-      minusSku: 1,
-      totalInputQty: 15,
-      totalSystemQty: 25,
-      totalAbsSelisih: 12,
-      txTotal: 4,
-      outstandingDocsCount: 1,
-      lastTxDate: '25/11/2026',
-      locators: ['PRT-JKT', 'AMT-JKT'],
-      fetchErrors: [],
+      area: 'Jakarta',
+      mts2SkuCount: 2,
+      mts2TotalQty: 50,
+      mts2ZeroCount: 0,
+      mts2NegativeCount: 0,
+      pokHangingCount: 1,
+      pokNoDocCount: 1,
+      pokTotalQty: 12,
+      imIpCount: 1,
+      imRegulerCount: 0,
+      tarikanDocsCount: 1,
+      coRowsCount: 1,
+      coPendingPodCount: 1,
     },
   ],
-  reconciliation: [
+  mts2Items: [
     {
-      id: 'jkt-acc-1',
-      branch: 'Jakarta',
-      category: 'accessories',
-      locator: 'PRT-JKT',
-      kode: 'SKU-01',
-      namaBahan: 'Kertas Stiker',
-      uom: 'PCS',
-      awal: 10,
-      masuk: 5,
-      keluar: 0,
-      stokInput: 15,
-      stokSistem: 10,
-      selisih: 5,
-      absSelisih: 5,
-      status: 'surplus_input',
-      whType: 'PRT',
-      whGroup: 'PRT',
-      txCount: 2,
-      lastDate: '25/11/2026',
-    },
-    {
-      id: 'jkt-rm-1',
-      branch: 'Jakarta',
-      category: 'raw_material',
+      id: '1',
+      whGroup: 'GS',
+      whType: '10-FG',
+      area: 'Jakarta',
       locator: 'AMT-JKT',
-      kode: 'RM-99',
-      namaBahan: 'Aluminium Roll',
-      uom: 'MTR',
-      awal: 0,
-      masuk: 0,
-      keluar: 0,
-      stokInput: 0,
-      stokSistem: 15,
-      selisih: -15,
-      absSelisih: 15,
-      status: 'minus_input',
-      whType: 'AMT',
-      whGroup: 'AMT',
-      txCount: 0,
-      lastDate: '',
+      parentGroup: 'ATAP',
+      classification: 'SKU',
+      searchKey: 'SKU-01',
+      name: 'Atap Galvalum',
+      uom: 'LBR',
+      startQty: 40,
+      mrExternal: 0,
+      mrInternal: 0,
+      crPlus: 0,
+      matToPlus: 0,
+      prodPlus: 10,
+      shipExtMinus: 0,
+      shipIntMinus: 0,
+      vendRetMinus: 0,
+      matFromMinus: 0,
+      pMinus: 0,
+      adjPlus: 0,
+      internalUse: 0,
+      lastQty: 50,
     },
   ],
   pokItems: [
     {
-      id: 'pok-1',
-      locator: 'POK-JKT',
+      id: 'p1',
+      cabang: 'Jakarta',
+      locator: 'AMT-JKT - POK',
       searchKey: 'SKU-01',
-      name: 'Kertas Stiker',
-      uom: 'PCS',
-      startQty: 10,
+      name: 'Atap Galvalum',
+      uom: 'LBR',
+      startQty: 0,
       mr: 0,
       crPlus: 0,
-      matToPlus: 0,
+      matToPlus: 12,
       prodPlus: 0,
       shipMinus: 0,
       vendRetMinus: 0,
       matFromMinus: 0,
       pMinus: 0,
       adjPlus: 0,
-      lastQty: 10,
+      lastQty: 12,
       moveQty: 0,
-      selisih: 10,
-      absSelisih: 10,
-      docNo: '',
-      cabang: 'Jakarta',
-      movementDate: '2026-11-01',
+      selisih: 12,
+      docNo: 'Tidak Ditemukan',
+      movementDate: '2026-11-20',
+      agingDays: 17,
       auditStatus: 'tanpa_dokumen',
-      agingDays: 24,
     },
   ],
-  outstandingDocs: [
+  pokLedgerItems: [],
+  imIpItems: [],
+  imItems: [],
+  tarikanDocs: [
     {
-      menu: 'Material Movement',
-      status: 'Draft',
-      createdBy: 'budi',
-      docNo: 'MM-001',
-      docDate: '2026-11-24',
+      id: 't1',
+      source: 'tarikan',
+      menu: 'Inventory Move',
+      status: 'In Progress',
+      createdBy: 'Andi',
+      docNo: 'IM-01',
+      docDate: '2026-12-07',
       area: 'Jakarta',
     },
   ],
-  transactions: [
+  out1Docs: [
     {
-      branch: 'Jakarta',
-      category: 'accessories',
-      date: '25/11/2026',
-      namaBahan: 'Kertas Stiker',
-      qty: 5,
-      uom: 'PCS',
-      ioType: 'IN',
-      locator: 'PRT-JKT',
-      locatorTo: '',
-      docNo: 'DOC-1',
-      keterangan: 'Masuk',
-      kode: 'SKU-01',
+      id: 'o1',
+      source: 'out1',
+      menu: 'Sales Order',
+      status: 'Draft',
+      createdBy: 'Siti',
+      docNo: 'SO-01',
+      docDate: '2026-12-07',
+      area: 'Semua Area',
     },
   ],
+  coItems: [
+    {
+      id: 'c1',
+      area: '01-Jakarta',
+      areaNormalized: 'Jakarta',
+      marketingGroup: 'PROJECT',
+      locator: 'AMT-JKT',
+      soDate: '2026-03-10',
+      promisedDate: '2026-03-12',
+      salesOrder: 'SO-1',
+      businessPartner: 'PT ABC',
+      poNo: 'PO-1',
+      sjDate: '2026-03-13',
+      suratJalan: 'SJ-1',
+      pic: 'Doni',
+      category: 'ATAP',
+      type: 'GENTENG',
+      kodeBarang: 'SKU-01',
+      nama: 'Atap Galvalum',
+      volume: 10,
+      sjDraft: '1',
+      sjInProgress: '0',
+      routeDraft: '0',
+      routeComplete: '0',
+      sjComplete: '0',
+      ePod: '0',
+      pod: '0',
+      totalVolume: 10,
+      faktur: '',
+      shipmentLocation: 'JKT',
+      isSjComplete: false,
+      isPodComplete: false,
+      isFakturReady: false,
+    },
+  ],
+  mmrItems: [],
+  masterProdukItems: [
+    {
+      id: 'mp1',
+      kodeProduk: 'SKU-01',
+      namaProduk: 'Atap Galvalum',
+      satuan: 'LBR',
+      kategori: 'ATAP',
+      rphJkt: 10,
+      rphKrw: 0,
+      rphSmg: 0,
+      rphSby: 0,
+      rphJbr: 0,
+      rphPtk: 0,
+      rphBjm: 0,
+      rphPkb: 0,
+      rphMdn: 0,
+      rphPlb: 0,
+      rphMks: 0,
+      hasSystemStock: true,
+    },
+  ],
+  masterKodeSet: new Set(['SKU-01']),
 };
 
-test('query_reconciliation separates INPUT_ONLY vs MTS2_ONLY cleanly', () => {
-  const inputOnly = executeAiToolCall(sampleStore, 'query_reconciliation', {
-    source: 'INPUT_ONLY',
-  });
-  assert.equal(inputOnly.responsePayload.totalMatched, 1);
-  assert.equal(inputOnly.dataset?.rows.length, 1);
-  assert.equal(inputOnly.dataset?.rows[0].kode, 'SKU-01');
+test('AI tools query area overview, mts2, pok, outstanding, and co accurately', () => {
+  const areaRes = executeAiToolCall(MOCK_STORE, 'query_area_overview', { area: 'Jakarta' }, 0);
+  assert.equal(areaRes.dataset?.kind, 'area_overview');
+  assert.equal(areaRes.dataset?.totalMatched, 1);
 
-  const mts2Only = executeAiToolCall(sampleStore, 'query_reconciliation', {
-    source: 'MTS2_ONLY',
-  });
-  assert.equal(mts2Only.responsePayload.totalMatched, 1);
-  assert.equal(mts2Only.dataset?.rows[0].kode, 'RM-99');
-});
+  const mtsRes = executeAiToolCall(MOCK_STORE, 'query_mts2', { area: 'Jakarta', stockFilter: 'POSITIVE' }, 1);
+  assert.equal(mtsRes.dataset?.kind, 'mts2');
+  assert.equal(mtsRes.dataset?.totalMatched, 1);
 
-test('query_branch_health separates inputted SKUs and MTS2-only SKUs', () => {
-  const res = executeAiToolCall(sampleStore, 'query_branch_health', { branch: 'Jakarta' });
-  const rows = res.responsePayload.rows as Array<Record<string, unknown>>;
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].inputSkuCount, 1);
-  assert.equal(rows[0].mts2OnlySkuCount, 1);
-  assert.equal(rows[0].totalSystemForInputQty, 10);
-  assert.equal(rows[0].totalAbsMts2OnlySelisih, 15);
-});
-
-test('query_pok, query_outstanding_docs, and query_transactions return matching datasets', () => {
-  const pokRes = executeAiToolCall(sampleStore, 'query_pok', {
-    auditStatus: 'tanpa_dokumen',
-    minAgingDays: 14,
-  });
-  assert.equal(pokRes.responsePayload.totalMatched, 1);
+  const pokRes = executeAiToolCall(MOCK_STORE, 'query_pok', { auditStatus: 'tanpa_dokumen' }, 2);
   assert.equal(pokRes.dataset?.kind, 'pok');
+  assert.equal(pokRes.dataset?.totalMatched, 1);
 
-  const outRes = executeAiToolCall(sampleStore, 'query_outstanding_docs', {
-    area: 'Jakarta',
-    status: 'Draft',
-  });
-  assert.equal(outRes.responsePayload.totalMatched, 1);
-  assert.equal(outRes.dataset?.kind, 'outstanding');
+  const out1Res = executeAiToolCall(MOCK_STORE, 'query_outstanding', { source: 'out1' }, 3);
+  assert.equal(out1Res.dataset?.kind, 'outstanding');
+  assert.equal(out1Res.dataset?.rows[0].docNo, 'SO-01');
 
-  const txRes = executeAiToolCall(sampleStore, 'query_transactions', {
-    branch: 'Jakarta',
-    ioType: 'IN',
-  });
-  assert.equal(txRes.responsePayload.totalMatched, 1);
-  assert.equal(txRes.dataset?.kind, 'transactions');
+  const coRes = executeAiToolCall(MOCK_STORE, 'query_co', { stage: 'PENDING_POD' }, 4);
+  assert.equal(coRes.dataset?.kind, 'co');
+  assert.equal(coRes.dataset?.totalMatched, 1);
 });

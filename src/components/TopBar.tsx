@@ -1,32 +1,32 @@
 import { Building2, Menu, RefreshCw } from 'lucide-react';
-import { ALL_BRANCHES } from '../lib/sheetConfig';
-import type { BranchName } from '../lib/types';
 import type { NavTab } from './Sidebar';
 
 interface TopBarProps {
   activeTab: NavTab;
-  selectedBranch: BranchName | 'ALL';
-  onChangeBranch: (branch: BranchName | 'ALL') => void;
+  areas: string[];
+  selectedArea: string;
+  onChangeArea: (area: string) => void;
   onRefresh: () => void;
   isRefreshing: boolean;
   onOpenMobileMenu: () => void;
 }
 
 const TAB_TITLES: Record<NavTab, { section: string; title: string }> = {
-  overview: { section: 'Monitoring Stok', title: 'Ringkasan Seluruh Cabang' },
-  reconciliation: { section: 'Rekonsiliasi', title: 'Input Cabang vs Bot MTS2' },
-  accessories: { section: 'Laporan Inputan', title: 'Accessories (INPUT)' },
-  raw_material: { section: 'Laporan Inputan', title: 'Raw Material (INPUT RM)' },
-  manufacturing: { section: 'Laporan Inputan', title: 'Manufacturing (INPUT MFG)' },
-  pok: { section: 'Monitoring Transit', title: 'Data POK (Update MTS POK)' },
-  bot: { section: 'Sumber Sistem', title: 'Monitoring Tarikan Bot' },
-  ai: { section: 'Asisten Cerdas', title: 'Analis AI & Penarikan Data' },
+  overview: { section: 'Workbook ERP', title: 'Ringkasan Seluruh Sheet & Area' },
+  mts2: { section: 'Sheet MTS2', title: 'Stok Sistem & Mutasi Gudang' },
+  pok: { section: 'Sheet POK', title: 'Update MTS POK & Ledger Data' },
+  im: { section: 'Perpindahan Barang', title: 'Inventory Move (IM_IP & IM)' },
+  outstanding: { section: 'Dokumen Tertunda', title: 'Monitoring Tarikan & OUT1' },
+  co: { section: 'Pengiriman', title: 'Monitor Status Surat Jalan (CO)' },
+  master: { section: 'Penerimaan & Master', title: 'MMR iDempiere & Master Produk' },
+  ai: { section: 'Asisten Cerdas', title: 'Analis AI Lintas Sheet' },
 };
 
 export function TopBar({
   activeTab,
-  selectedBranch,
-  onChangeBranch,
+  areas,
+  selectedArea,
+  onChangeArea,
   onRefresh,
   isRefreshing,
   onOpenMobileMenu,
@@ -61,23 +61,23 @@ export function TopBar({
       <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
         <div className="flex items-center gap-2">
           <label
-            htmlFor="global-branch-filter"
+            htmlFor="global-area-filter"
             className="hidden md:flex items-center gap-1.5 text-xs font-medium text-slate-600 whitespace-nowrap"
           >
             <Building2 className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
-            <span>Cabang:</span>
+            <span>Area:</span>
           </label>
           <select
-            id="global-branch-filter"
-            aria-label="Filter Cabang"
-            value={selectedBranch}
-            onChange={(e) => onChangeBranch(e.target.value as BranchName | 'ALL')}
-            className="h-9 max-w-[138px] sm:max-w-none rounded-lg border border-slate-300 bg-white px-2.5 sm:px-3 text-xs sm:text-sm font-medium text-slate-800 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+            id="global-area-filter"
+            aria-label="Filter Area"
+            value={selectedArea}
+            onChange={(e) => onChangeArea(e.target.value)}
+            className="h-9 max-w-[144px] sm:max-w-none rounded-lg border border-slate-300 bg-white px-2.5 sm:px-3 text-xs sm:text-sm font-medium text-slate-800 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
           >
-            <option value="ALL">Semua Cabang (11)</option>
-            {ALL_BRANCHES.map((b) => (
-              <option key={b} value={b}>
-                {b}
+            <option value="ALL">Semua Area ({areas.length})</option>
+            {areas.map((area) => (
+              <option key={area} value={area}>
+                {area}
               </option>
             ))}
           </select>

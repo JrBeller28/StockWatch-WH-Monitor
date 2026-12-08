@@ -1,6 +1,6 @@
 {
   "name": "StockWatch ERP Monitor",
-  "description": "Dashboard monitoring tarikan Bot MTS2, dokumen outstanding, dan rekonsiliasi stok inputan cabang (Accessories, Raw Material, Manufacturing) terhadap stok sistem.",
+  "description": "Dashboard monitoring dan pengolahan terpadu seluruh sheet workbook ERP Google Sheets (MTS2, Data, Update MTS POK, IM_IP, IM, Tarikan, OUT1, CO, MMR_iDempiere, Master_Produk).",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

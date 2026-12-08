@@ -1,25 +1,24 @@
 import {
-  Activity,
   ArrowLeftRight,
   Boxes,
-  Factory,
-  GitCompare,
-  Layers,
+  Database,
+  FileSpreadsheet,
   LayoutDashboard,
-  Package,
+  PackageSearch,
   Sparkles,
+  Truck,
   X,
 } from 'lucide-react';
 import type { BotInfo } from '../lib/types';
 
 export type NavTab =
   | 'overview'
-  | 'reconciliation'
-  | 'accessories'
-  | 'raw_material'
-  | 'manufacturing'
+  | 'mts2'
   | 'pok'
-  | 'bot'
+  | 'im'
+  | 'outstanding'
+  | 'co'
+  | 'master'
   | 'ai';
 
 interface SidebarProps {
@@ -38,50 +37,50 @@ const NAV_ITEMS: Array<{
 }> = [
   {
     id: 'overview',
-    label: 'Ringkasan Cabang',
-    sublabel: 'Ikhtisar 11 cabang & selisih',
+    label: 'Ringkasan Workbook',
+    sublabel: 'Ikhtisar 11 sheet & area',
     icon: LayoutDashboard,
   },
   {
-    id: 'reconciliation',
-    label: 'Rekonsiliasi Stok',
-    sublabel: 'Input Cabang vs Bot MTS2',
-    icon: GitCompare,
-  },
-  {
-    id: 'accessories',
-    label: 'Accessories',
-    sublabel: 'Sheet INPUT',
-    icon: Package,
-  },
-  {
-    id: 'raw_material',
-    label: 'Raw Material',
-    sublabel: 'Sheet INPUT RM',
-    icon: Layers,
-  },
-  {
-    id: 'manufacturing',
-    label: 'Manufacturing',
-    sublabel: 'Sheet INPUT MFG',
-    icon: Factory,
+    id: 'mts2',
+    label: 'Stok Sistem (MTS2)',
+    sublabel: 'Saldo & mutasi gudang',
+    icon: Database,
   },
   {
     id: 'pok',
-    label: 'Data POK',
-    sublabel: 'Update MTS POK & Analisis',
+    label: 'Data POK & Ledger',
+    sublabel: 'Update MTS POK & Data',
     icon: ArrowLeftRight,
   },
   {
-    id: 'bot',
-    label: 'Monitoring Bot',
-    sublabel: 'Tarikan, OUT1 & MTS2',
-    icon: Activity,
+    id: 'im',
+    label: 'Inventory Move',
+    sublabel: 'Sheet IM_IP & IM',
+    icon: Truck,
+  },
+  {
+    id: 'outstanding',
+    label: 'Dokumen Outstanding',
+    sublabel: 'Sheet Tarikan & OUT1',
+    icon: FileSpreadsheet,
+  },
+  {
+    id: 'co',
+    label: 'Surat Jalan (CO)',
+    sublabel: 'Monitor SJ, POD & Faktur',
+    icon: PackageSearch,
+  },
+  {
+    id: 'master',
+    label: 'MMR & Master Produk',
+    sublabel: 'MMR_iDempiere & Master',
+    icon: Boxes,
   },
   {
     id: 'ai',
     label: 'Analis AI',
-    sublabel: 'Tanya analisis & tarik data',
+    sublabel: 'Tanya analisis lintas sheet',
     icon: Sparkles,
   },
 ];
@@ -114,7 +113,7 @@ export function Sidebar({
         </button>
       </div>
 
-      <nav aria-label="Menu Laporan Utama" className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
+      <nav aria-label="Menu Laporan Workbook" className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.id;
@@ -156,17 +155,17 @@ export function Sidebar({
 
       {botInfo && (
         <div className="border-t border-slate-200 px-4 py-3.5 text-xs text-slate-600 space-y-1.5 bg-slate-50/70">
-          <div className="font-medium text-slate-800">Jadwal Tarikan Bot</div>
+          <div className="font-medium text-slate-800">Tarikan Sheet Terbaru</div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-slate-500">Info / IM_IP</span>
+            <span className="font-mono tabular-nums text-slate-800 truncate">
+              {botInfo.lastUpdated || '-'}
+            </span>
+          </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-slate-500">MTS2</span>
             <span className="font-mono tabular-nums text-slate-800 truncate">
               {botInfo.mts2PulledAt || '-'}
-            </span>
-          </div>
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-slate-500">OUT1</span>
-            <span className="font-mono tabular-nums text-slate-800 truncate">
-              {botInfo.lastUpdatedOut1 || '-'}
             </span>
           </div>
         </div>

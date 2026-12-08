@@ -1,22 +1,28 @@
 import {
-  ALL_BRANCHES,
-  BRANCH_CONFIGS,
-  isExcludedLocatorForCategory,
+  areaMatchesFilter,
+  inferAreaFromLocator,
+  normalizeAreaName,
 } from './sheetConfig';
 import type {
-  BranchAggregatedItem,
-  BranchHealth,
-  BranchName,
-  BranchTransaction,
-  CategoryType,
+  AreaOverviewRow,
+  CoItem,
+  CoSummary,
+  InventoryMoveItem,
+  InventoryMoveKind,
+  InventoryMoveSummary,
+  MasterProdukItem,
+  MmrItem,
   Mts2Item,
   OutstandingDoc,
+  OutstandingSource,
+  OutstandingSummary,
+  OverviewInsight,
+  PokAgingBuckets,
   PokAnalysisSummary,
   PokAuditStatus,
   PokBranchBreakdown,
   PokItem,
-  ReconciliationItem,
-  StockStatus,
+  PokLedgerItem,
 } from './types';
 
 export function round2(value: number): number {
@@ -44,27 +50,35 @@ const MONTH_MAP: Record<string, number> = {
 };
 
 /**
- * Parses common Google Sheets date strings into epoch ms (-1 if unparseable):
- * - "18-Nov-2026", "25-Nov-26", "2-Jun-26", "19-Okt-26"
- * - "25/11/26", "25/11/2026" (DMY) or "11/21/26", "11/12/26" (MDY)
- * - "2026-11-25"
+ * Converts Excel serial numbers (e.g., 46359 -> "2026-12-03") or text dates into readable ISO date strings when serial.
  */
+export function normalizeSheetDate(raw: string | undefined | null): string {
+  const s = (raw ?? '').trim();
+  if (!s || s === '-') return '';
+  if (/^\d{5}$/.test(s)) {
+    const serial = Number(s);
+    if (serial >= 30000 && serial <= 80000) {
+      const dt = new Date(Date.UTC(1899, 11, 30) + serial * 86400_000);
+      return dt.toISOString().slice(0, 10);
+    }
+  }
+  return s.replace(/\s+00:00:00$/, '');
+}
+
 export function parseFlexibleDateMs(
   raw: string | undefined | null,
   preferMdy = false
 ): number {
   if (!raw) return -1;
-  const s = raw.trim();
+  const s = normalizeSheetDate(raw);
   if (!s || s === '-' || s.toLowerCase() === 'tidak ditemukan') return -1;
 
-  // YYYY-MM-DD (optionally with time)
   const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s);
   if (iso) {
     const dt = Date.UTC(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]));
     return Number.isNaN(dt) ? -1 : dt;
   }
 
-  // DD-MMM-YYYY or DD-MMM-YY (or with spaces/slashes)
   const dmyText = /^(\d{1,2})[-\s/]([A-Za-z]{3,})[-\s/](\d{2,4})$/.exec(s);
   if (dmyText) {
     const day = Number(dmyText[1]);
@@ -76,7 +90,6 @@ export function parseFlexibleDateMs(
     }
   }
 
-  // Numeric DD/MM/YY or MM/DD/YY (slash or hyphen)
   const num = /^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$/.exec(s);
   if (num) {
     const p1 = Number(num[1]);
@@ -94,7 +107,6 @@ export function parseFlexibleDateMs(
       const dmyMs = Date.UTC(year, p2 - 1, p1);
       const mdyMs = Date.UTC(year, p1 - 1, p2);
       if (preferMdy) return mdyMs;
-      // Avoid interpreting a past MDY date (e.g., 11/12/26 = Nov 12) as a future DMY date (Dec 11)
       const nowPlusBuffer = Date.now() + 2 * 86400_000;
       if (dmyMs > nowPlusBuffer && mdyMs <= nowPlusBuffer) return mdyMs;
       return dmyMs;
@@ -105,33 +117,6 @@ export function parseFlexibleDateMs(
   return Number.isNaN(fallback) ? -1 : fallback;
 }
 
-function pickLatestDate(current: string, candidate: string, preferMdy = false): string {
-  const cand = candidate.trim();
-  if (!cand) return current;
-  const curr = current.trim();
-  if (!curr) return cand;
-
-  const currMs = parseFlexibleDateMs(curr, preferMdy);
-  const candMs = parseFlexibleDateMs(cand, preferMdy);
-  if (currMs >= 0 && candMs >= 0) {
-    return candMs >= currMs ? cand : curr;
-  }
-  if (candMs >= 0 && currMs < 0) return cand;
-  if (currMs >= 0 && candMs < 0) return curr;
-  return cand;
-}
-
-/**
- * Parses numeric values from mixed Indonesian & US Google Sheets CSV formats:
- * - "1,199.00" -> 1199
- * - "25,000.00" -> 25000
- * - "180,75" -> 180.75
- * - "20,00" -> 20
- * - "1,000" -> 1000
- * - "258." -> 258
- * - "1.199,50" -> 1199.5
- * - "" / "#N/A" / "-" -> 0
- */
 export function parseSmartNumber(raw: string | undefined | null): number {
   if (!raw) return 0;
   const cleaned = raw.trim().replace(/\s+/g, '');
@@ -139,27 +124,22 @@ export function parseSmartNumber(raw: string | undefined | null): number {
 
   const hasDot = cleaned.includes('.');
   const hasComma = cleaned.includes(',');
-
   let normalized = cleaned;
 
   if (hasDot && hasComma) {
     const lastDot = cleaned.lastIndexOf('.');
     const lastComma = cleaned.lastIndexOf(',');
     if (lastComma > lastDot) {
-      // European / Indonesian format: 1.234,56
       normalized = cleaned.replace(/\./g, '').replace(',', '.');
     } else {
-      // US format: 1,234.56
       normalized = cleaned.replace(/,/g, '');
     }
   } else if (hasComma && !hasDot) {
     const parts = cleaned.split(',');
     const lastPart = parts[parts.length - 1];
-    // If multiple commas (1,000,000) or exactly 3 trailing digits (1,000), treat comma as thousands
     if (parts.length > 2 || lastPart.length === 3) {
       normalized = cleaned.replace(/,/g, '');
     } else {
-      // Otherwise decimal comma (e.g., "180,75", "20,00", "4,5")
       normalized = cleaned.replace(',', '.');
     }
   }
@@ -168,9 +148,6 @@ export function parseSmartNumber(raw: string | undefined | null): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-/**
- * RFC 4180 CSV parser supporting embedded newlines, quotes, and escaped double quotes.
- */
 export function parseCsv(text: string): string[][] {
   const rows: string[][] = [];
   let currentRow: string[] = [];
@@ -236,886 +213,1032 @@ export function extractPubHtmlTabs(html: string): Record<string, string> {
   return tabs;
 }
 
+function extractPulledAtFromRow(row: string[]): string {
+  for (const cell of row) {
+    const trimmed = (cell ?? '').trim();
+    if (trimmed.toLowerCase().includes('terakhir ditarik:')) {
+      return trimmed.replace(/terakhir ditarik:\s*/i, '').trim();
+    }
+  }
+  return '';
+}
+
 export function parseBotInfoCsv(csvText: string): {
-  lastUpdatedOut1: string;
-  totalRowsOut1: number;
-  sourceOut1: string;
+  lastUpdated: string;
+  totalRows: number;
+  totalCols: number;
+  sourceLabel: string;
 } {
   const rows = parseCsv(csvText);
-  let lastUpdatedOut1 = '';
-  let totalRowsOut1 = 0;
-  let sourceOut1 = '';
+  let lastUpdated = '';
+  let totalRows = 0;
+  let totalCols = 0;
+  let sourceLabel = '';
 
   for (const row of rows) {
     const key = (row[0] ?? '').trim().toLowerCase();
     const val = (row[1] ?? '').trim();
-    if (key.includes('last updated')) lastUpdatedOut1 = val;
-    else if (key.includes('total rows')) totalRowsOut1 = Math.round(parseSmartNumber(val));
-    else if (key.includes('source')) sourceOut1 = val;
+    if (key.includes('last updated')) lastUpdated = val;
+    else if (key.includes('total rows')) totalRows = parseSmartNumber(val);
+    else if (key.includes('total cols')) totalCols = parseSmartNumber(val);
+    else if (key.includes('source')) sourceLabel = val;
   }
 
-  return { lastUpdatedOut1, totalRowsOut1, sourceOut1 };
+  return { lastUpdated, totalRows, totalCols, sourceLabel };
 }
 
+/**
+ * Parses tab `MTS2` (24 columns):
+ * R1: Periode :, ...
+ * R2 header: WH Group(0), WH Type(1), .(2 / Terakhir Ditarik), Area(3), Locator(4), Parent Group(5),
+ * Classification(6), Search Key(7), Name(8), UOM(9), Start Qty(10), MR External(11), MR Internal(12),
+ * CR+(13), MatTO+(14), Prod+(15), Ship Ext-(16), Ship Int-(17), VendRet-(18), MatFrom-(19),
+ * P-(20), Adj+(21), Internal Use(22), Last Qty(23)
+ */
 export function parseMts2Csv(csvText: string): {
   period: string;
   pulledAt: string;
   items: Mts2Item[];
-  nameToCode: Map<string, string>;
 } {
   const rows = parseCsv(csvText);
   let period = '';
   let pulledAt = '';
-  let headerRowIdx = -1;
+  let headerIdx = -1;
 
-  for (let i = 0; i < Math.min(10, rows.length); i++) {
+  for (let i = 0; i < Math.min(rows.length, 10); i++) {
     const row = rows[i];
-    if ((row[0] ?? '').toLowerCase().includes('periode')) {
+    const col0 = (row[0] ?? '').trim().toLowerCase();
+    const col3 = (row[3] ?? '').trim().toLowerCase();
+    const col7 = (row[7] ?? '').trim().toLowerCase();
+
+    if (col0.startsWith('periode')) {
       period = (row[1] ?? '').trim();
     }
-    for (const cell of row) {
-      if (cell.includes('Terakhir Ditarik:')) {
-        pulledAt = cell.replace('Terakhir Ditarik:', '').trim();
-      }
-    }
-    if ((row[0] ?? '').trim() === 'WH Group' && (row[1] ?? '').trim() === 'WH Type') {
-      headerRowIdx = i;
-    }
-  }
+    const foundPulled = extractPulledAtFromRow(row);
+    if (foundPulled) pulledAt = foundPulled;
 
-  const startIdx = headerRowIdx >= 0 ? headerRowIdx + 1 : 3;
-  const items: Mts2Item[] = [];
-  const nameToCode = new Map<string, string>();
-
-  for (let i = startIdx; i < rows.length; i++) {
-    const r = rows[i];
-    if (r.length < 24) continue;
-    const searchKey = (r[7] ?? '').trim();
-    const locator = (r[4] ?? '').trim();
-    const name = (r[8] ?? '').trim();
-    if (!searchKey || !locator) continue;
-
-    const item: Mts2Item = {
-      whGroup: (r[0] ?? '').trim(),
-      whType: (r[1] ?? '').trim(),
-      area: (r[3] ?? '').trim(),
-      locator,
-      parentGroup: (r[5] ?? '').trim(),
-      classification: (r[6] ?? '').trim(),
-      searchKey,
-      name,
-      uom: (r[9] ?? '').trim(),
-      startQty: parseSmartNumber(r[10]),
-      mrExternal: parseSmartNumber(r[11]),
-      mrInternal: parseSmartNumber(r[12]),
-      prodPlus: parseSmartNumber(r[15]),
-      shipExtMinus: parseSmartNumber(r[16]),
-      shipIntMinus: parseSmartNumber(r[17]),
-      adjPlus: parseSmartNumber(r[21]),
-      internalUse: parseSmartNumber(r[22]),
-      lastQty: parseSmartNumber(r[23]),
-    };
-
-    items.push(item);
-
-    if (name && !nameToCode.has(name.toUpperCase())) {
-      nameToCode.set(name.toUpperCase(), searchKey);
-    }
-  }
-
-  return { period, pulledAt, items, nameToCode };
-}
-
-export function parseTarikanCsv(csvText: string): {
-  pulledAt: string;
-  docs: OutstandingDoc[];
-} {
-  const rows = parseCsv(csvText);
-  let pulledAt = '';
-  let headerRowIdx = -1;
-
-  for (let i = 0; i < Math.min(8, rows.length); i++) {
-    const r = rows[i];
-    if ((r[0] ?? '').trim() === 'Menu' && (r[1] ?? '').trim() === 'Document Status') {
-      headerRowIdx = i;
+    if (col0 === 'wh group' && col3 === 'area' && col7 === 'search key') {
+      headerIdx = i;
       break;
     }
   }
 
-  const startIdx = headerRowIdx >= 0 ? headerRowIdx + 1 : 2;
-  const docs: OutstandingDoc[] = [];
+  if (headerIdx < 0) headerIdx = 2;
 
-  for (let i = startIdx; i < rows.length; i++) {
+  const items: Mts2Item[] = [];
+  for (let i = headerIdx + 1; i < rows.length; i++) {
     const r = rows[i];
-    if (r.length < 5) continue;
-    const menu = (r[0] ?? '').trim();
-    const status = (r[1] ?? '').trim();
-    let createdBy = (r[2] ?? '').trim();
-    const docNo = (r[3] ?? '').trim();
-    const docDate = (r[4] ?? '').trim();
-    const area = (r[5] ?? '').trim();
+    if (!r || r.length < 10) continue;
+    const whGroup = (r[0] ?? '').trim();
+    if (!whGroup || whGroup.toLowerCase().includes('grand total')) continue;
 
-    if (createdBy.includes('Terakhir Ditarik:')) {
-      if (!pulledAt) {
-        pulledAt = createdBy.replace('Terakhir Ditarik:', '').trim();
-      }
-      createdBy = 'System / Draft';
+    const searchKey = (r[7] ?? '').trim();
+    const locator = (r[4] ?? '').trim();
+    if (!searchKey || !locator) continue;
+
+    items.push({
+      id: `${i}-${locator}-${searchKey}`,
+      whGroup,
+      whType: (r[1] ?? '').trim(),
+      area: normalizeAreaName(r[3]),
+      locator,
+      parentGroup: (r[5] ?? '').trim(),
+      classification: (r[6] ?? '').trim(),
+      searchKey,
+      name: (r[8] ?? '').trim(),
+      uom: (r[9] ?? '').trim(),
+      startQty: round2(parseSmartNumber(r[10])),
+      mrExternal: round2(parseSmartNumber(r[11])),
+      mrInternal: round2(parseSmartNumber(r[12])),
+      crPlus: round2(parseSmartNumber(r[13])),
+      matToPlus: round2(parseSmartNumber(r[14])),
+      prodPlus: round2(parseSmartNumber(r[15])),
+      shipExtMinus: round2(parseSmartNumber(r[16])),
+      shipIntMinus: round2(parseSmartNumber(r[17])),
+      vendRetMinus: round2(parseSmartNumber(r[18])),
+      matFromMinus: round2(parseSmartNumber(r[19])),
+      pMinus: round2(parseSmartNumber(r[20])),
+      adjPlus: round2(parseSmartNumber(r[21])),
+      internalUse: round2(parseSmartNumber(r[22])),
+      lastQty: round2(parseSmartNumber(r[23])),
+    });
+  }
+
+  return { period, pulledAt, items };
+}
+
+/**
+ * Parses tab `Data` (sparse columns Material Transaction Summary):
+ * R2: Date : ..., Terakhir Ditarik: ...
+ * R3 header: col[0]=Locator, col[2]=Search Key, col[5]=Name, col[7]=UOM,
+ * col[9]=Start Qty, col[10]=MR, col[11]=CR+, col[12]=MatTO+, col[13]=Prod +,
+ * col[14]=Ship -, col[15]=VendRet -, col[16]=MatFrom -, col[17]=P-, col[18]=Adj+, col[19]=Last Qty
+ */
+export function parsePokDataLedgerCsv(csvText: string): {
+  ledgerDate: string;
+  pulledAt: string;
+  items: PokLedgerItem[];
+} {
+  const rows = parseCsv(csvText);
+  let ledgerDate = '';
+  let pulledAt = '';
+  let headerIdx = -1;
+
+  for (let i = 0; i < Math.min(rows.length, 10); i++) {
+    const row = rows[i];
+    const rowText = row.map((c) => (c ?? '').trim()).join(' ');
+    const dateMatch = /Date\s*:\s*([0-9:-]+(?:\s+[0-9:]+)?)/i.exec(rowText);
+    if (dateMatch && !ledgerDate) {
+      ledgerDate = dateMatch[1].trim();
+    }
+    const foundPulled = extractPulledAtFromRow(row);
+    if (foundPulled) pulledAt = foundPulled;
+
+    if (
+      (row[0] ?? '').trim().toLowerCase() === 'locator' &&
+      (row[2] ?? '').trim().toLowerCase() === 'search key'
+    ) {
+      headerIdx = i;
+      break;
+    }
+  }
+
+  if (headerIdx < 0) headerIdx = 3;
+
+  const items: PokLedgerItem[] = [];
+  for (let i = headerIdx + 1; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r || r.length < 10) continue;
+    const locator = (r[0] ?? '').trim();
+    if (!locator) continue;
+    const lowerLoc = locator.toLowerCase();
+    if (lowerLoc === 'sub total' || lowerLoc === 'grand total') continue;
+
+    const searchKey = (r[2] ?? '').trim();
+    if (!searchKey) continue;
+
+    items.push({
+      id: `ledger-${i}-${locator}-${searchKey}`,
+      cabang: inferAreaFromLocator(locator),
+      locator,
+      searchKey,
+      name: (r[5] ?? '').trim(),
+      uom: (r[7] ?? '').trim(),
+      startQty: round2(parseSmartNumber(r[9])),
+      mr: round2(parseSmartNumber(r[10])),
+      crPlus: round2(parseSmartNumber(r[11])),
+      matToPlus: round2(parseSmartNumber(r[12])),
+      prodPlus: round2(parseSmartNumber(r[13])),
+      shipMinus: round2(parseSmartNumber(r[14])),
+      vendRetMinus: round2(parseSmartNumber(r[15])),
+      matFromMinus: round2(parseSmartNumber(r[16])),
+      pMinus: round2(parseSmartNumber(r[17])),
+      adjPlus: round2(parseSmartNumber(r[18])),
+      lastQty: round2(parseSmartNumber(r[19])),
+    });
+  }
+
+  return { ledgerDate, pulledAt, items };
+}
+
+export function parsePokCsv(csvText: string, referenceDateMs = Date.now()): PokItem[] {
+  const rows = parseCsv(csvText);
+  if (rows.length < 2) return [];
+
+  let headerIdx = 0;
+  for (let i = 0; i < Math.min(rows.length, 6); i++) {
+    const c0 = (rows[i][0] ?? '').trim().toLowerCase();
+    const c1 = (rows[i][1] ?? '').trim().toLowerCase();
+    if (c0 === 'locator' && c1 === 'search key') {
+      headerIdx = i;
+      break;
+    }
+  }
+
+  const items: PokItem[] = [];
+  for (let i = headerIdx + 1; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r || r.length < 15) continue;
+
+    const locator = (r[0] ?? '').trim();
+    if (!locator || locator.toLowerCase() === 'sub total' || locator.toLowerCase() === 'grand total') {
+      continue;
     }
 
-    if (!menu && !docNo) continue;
+    const searchKey = (r[1] ?? '').trim();
+    if (!searchKey) continue;
+
+    const lastQty = round2(parseSmartNumber(r[14]));
+    const moveQty = round2(parseSmartNumber(r[15]));
+    const selisihRaw = (r[16] ?? '').trim();
+    const selisih = selisihRaw ? round2(parseSmartNumber(selisihRaw)) : round2(lastQty - moveQty);
+    const docNo = (r[17] ?? '').trim();
+    const cabang = normalizeAreaName(r[18]) || inferAreaFromLocator(locator);
+    const movementDate = normalizeSheetDate(r[19]);
+
+    const docLower = docNo.toLowerCase();
+    const hasValidDoc = Boolean(docNo && docLower !== 'tidak ditemukan' && docNo !== '-');
+
+    const parsedMs = parseFlexibleDateMs(movementDate);
+    let agingDays: number | null = null;
+    if (parsedMs >= 0) {
+      agingDays = Math.max(0, Math.round((referenceDateMs - parsedMs) / 86400_000));
+    }
+
+    let auditStatus: PokAuditStatus;
+    if (Math.abs(lastQty) < 0.01 && Math.abs(moveQty) < 0.01) {
+      auditStatus = 'clear';
+    } else if (!hasValidDoc) {
+      auditStatus = 'tanpa_dokumen';
+    } else if (Math.abs(selisih) >= 0.01) {
+      auditStatus = 'selisih_parsial';
+    } else {
+      auditStatus = 'siap_terima';
+    }
+
+    items.push({
+      id: `${i}-${locator}-${searchKey}`,
+      cabang,
+      locator,
+      searchKey,
+      name: (r[2] ?? '').trim(),
+      uom: (r[3] ?? '').trim(),
+      startQty: round2(parseSmartNumber(r[4])),
+      mr: round2(parseSmartNumber(r[5])),
+      crPlus: round2(parseSmartNumber(r[6])),
+      matToPlus: round2(parseSmartNumber(r[7])),
+      prodPlus: round2(parseSmartNumber(r[8])),
+      shipMinus: round2(parseSmartNumber(r[9])),
+      vendRetMinus: round2(parseSmartNumber(r[10])),
+      matFromMinus: round2(parseSmartNumber(r[11])),
+      pMinus: round2(parseSmartNumber(r[12])),
+      adjPlus: round2(parseSmartNumber(r[13])),
+      lastQty,
+      moveQty,
+      selisih,
+      docNo,
+      movementDate,
+      agingDays,
+      auditStatus,
+    });
+  }
+
+  return items;
+}
+
+/**
+ * Annotates POK items with matching Route/Vehicle/Driver info from `IM_IP` using Document No.
+ */
+export function linkPokWithImIp(pokItems: PokItem[], imIpItems: InventoryMoveItem[]): PokItem[] {
+  if (imIpItems.length === 0) return pokItems;
+
+  const byDocNo = new Map<string, InventoryMoveItem>();
+  for (const im of imIpItems) {
+    if (im.docNo) {
+      byDocNo.set(im.docNo.trim().toUpperCase(), im);
+    }
+  }
+
+  return pokItems.map((pok) => {
+    if (!pok.docNo || pok.docNo.toLowerCase() === 'tidak ditemukan') return pok;
+    const match = byDocNo.get(pok.docNo.trim().toUpperCase());
+    if (!match) return pok;
+    return {
+      ...pok,
+      linkedImIpRouteNo: match.routeNo !== '-' ? match.routeNo : '',
+      linkedImIpDriver: match.routeDriver !== '-' ? match.routeDriver : '',
+      linkedImIpVehicle: match.routeVehicle !== '-' ? match.routeVehicle : '',
+      linkedImIpRouteStatus: match.routeStatus !== '-' ? match.routeStatus : '',
+    };
+  });
+}
+
+export function analyzePokData(items: PokItem[]): PokAnalysisSummary {
+  const byBranchMap = new Map<string, PokBranchBreakdown>();
+  const aging: PokAgingBuckets = {
+    lt7Days: 0,
+    d7To14: 0,
+    d15To30: 0,
+    gt30Days: 0,
+    unknownDate: 0,
+  };
+
+  let hangingSkuCount = 0;
+  let totalHangingQty = 0;
+  let totalMoveQty = 0;
+  let totalAbsSelisih = 0;
+  let noDocCount = 0;
+  let partialMismatchCount = 0;
+  let readyToReceiveCount = 0;
+  let clearCount = 0;
+  let linkedToImIpCount = 0;
+
+  for (const item of items) {
+    const cabang = item.cabang || 'Lainnya';
+    let branchStats = byBranchMap.get(cabang);
+    if (!branchStats) {
+      branchStats = {
+        cabang,
+        totalRows: 0,
+        hangingRows: 0,
+        noDocRows: 0,
+        partialMismatchRows: 0,
+        readyToReceiveRows: 0,
+        totalLastQty: 0,
+        totalMoveQty: 0,
+        totalAbsSelisih: 0,
+      };
+      byBranchMap.set(cabang, branchStats);
+    }
+
+    branchStats.totalRows += 1;
+    branchStats.totalLastQty = round2(branchStats.totalLastQty + item.lastQty);
+    branchStats.totalMoveQty = round2(branchStats.totalMoveQty + item.moveQty);
+    branchStats.totalAbsSelisih = round2(branchStats.totalAbsSelisih + Math.abs(item.selisih));
+
+    if (item.linkedImIpRouteNo || item.linkedImIpDriver) {
+      linkedToImIpCount += 1;
+    }
+
+    if (item.auditStatus === 'clear') {
+      clearCount += 1;
+    } else {
+      hangingSkuCount += 1;
+      branchStats.hangingRows += 1;
+      totalHangingQty = round2(totalHangingQty + item.lastQty);
+      totalMoveQty = round2(totalMoveQty + item.moveQty);
+      totalAbsSelisih = round2(totalAbsSelisih + Math.abs(item.selisih));
+
+      if (item.auditStatus === 'tanpa_dokumen') {
+        noDocCount += 1;
+        branchStats.noDocRows += 1;
+      } else if (item.auditStatus === 'selisih_parsial') {
+        partialMismatchCount += 1;
+        branchStats.partialMismatchRows += 1;
+      } else {
+        readyToReceiveCount += 1;
+        branchStats.readyToReceiveRows += 1;
+      }
+
+      if (item.agingDays === null) aging.unknownDate += 1;
+      else if (item.agingDays <= 7) aging.lt7Days += 1;
+      else if (item.agingDays <= 14) aging.d7To14 += 1;
+      else if (item.agingDays <= 30) aging.d15To30 += 1;
+      else aging.gt30Days += 1;
+    }
+  }
+
+  const byBranch = Array.from(byBranchMap.values()).sort(
+    (a, b) => b.totalLastQty - a.totalLastQty || b.hangingRows - a.hangingRows
+  );
+
+  return {
+    totalRows: items.length,
+    hangingSkuCount,
+    totalHangingQty,
+    totalMoveQty,
+    totalAbsSelisih,
+    noDocCount,
+    partialMismatchCount,
+    readyToReceiveCount,
+    clearCount,
+    linkedToImIpCount,
+    byBranch,
+    aging,
+  };
+}
+
+/**
+ * Parses both `IM_IP` and `IM` tabs (25 columns, R3 header):
+ * Organization(0), Branch From(1), Locator From(2), Branch To(3), Locator To(4),
+ * Movement Date(5), Document No.(6), Document Type(7), Document Status(8),
+ * Product Category(9), Product Parent Group(10), Product Value(11), Product Name(12),
+ * UoM(13), Volume(M3)(14), Weight(Kg)(15), Movement Qty(16), Total Volume(17),
+ * Total Weight(18), Route No(19), Route Date(20), Route Vehicle(21), Route Car Type(22),
+ * Route Driver(23), Route Status(24)
+ */
+export function parseInventoryMoveCsv(
+  csvText: string,
+  kind: InventoryMoveKind
+): { pulledAt: string; items: InventoryMoveItem[] } {
+  const rows = parseCsv(csvText);
+  let pulledAt = '';
+  let headerIdx = -1;
+
+  for (let i = 0; i < Math.min(rows.length, 10); i++) {
+    const row = rows[i];
+    const foundPulled = extractPulledAtFromRow(row);
+    if (foundPulled) pulledAt = foundPulled;
+
+    if (
+      (row[0] ?? '').trim().toLowerCase() === 'organization' &&
+      (row[6] ?? '').trim().toLowerCase().includes('document no')
+    ) {
+      headerIdx = i;
+      break;
+    }
+  }
+
+  if (headerIdx < 0) headerIdx = 3;
+
+  const items: InventoryMoveItem[] = [];
+  for (let i = headerIdx + 1; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r || r.length < 17) continue;
+    const docNo = (r[6] ?? '').trim();
+    const productValue = (r[11] ?? '').trim();
+    if (!docNo || docNo === '#REF!' || !productValue) continue;
+
+    items.push({
+      id: `${kind}-${i}-${docNo}-${productValue}`,
+      kind,
+      organization: (r[0] ?? '').trim(),
+      branchFrom: normalizeAreaName(r[1]),
+      locatorFrom: (r[2] ?? '').trim(),
+      branchTo: normalizeAreaName(r[3]),
+      locatorTo: (r[4] ?? '').trim(),
+      movementDate: normalizeSheetDate(r[5]),
+      docNo,
+      docType: (r[7] ?? '').trim(),
+      docStatus: (r[8] ?? '').trim(),
+      productCategory: (r[9] ?? '').trim(),
+      productParentGroup: (r[10] ?? '').trim(),
+      productValue,
+      productName: (r[12] ?? '').trim(),
+      uom: (r[13] ?? '').trim(),
+      volumeM3: round2(parseSmartNumber(r[14])),
+      weightKg: round2(parseSmartNumber(r[15])),
+      movementQty: round2(parseSmartNumber(r[16])),
+      totalVolumeM3: round2(parseSmartNumber(r[17])),
+      totalWeightKg: round2(parseSmartNumber(r[18])),
+      routeNo: (r[19] ?? '').trim() || '-',
+      routeDate: normalizeSheetDate(r[20]) || '-',
+      routeVehicle: (r[21] ?? '').trim() || '-',
+      routeCarType: (r[22] ?? '').trim() || '-',
+      routeDriver: (r[23] ?? '').trim() || '-',
+      routeStatus: (r[24] ?? '').trim() || '-',
+    });
+  }
+
+  return { pulledAt, items };
+}
+
+export function summarizeInventoryMove(items: InventoryMoveItem[]): InventoryMoveSummary {
+  const docSet = new Set<string>();
+  const routeSet = new Set<string>();
+  const branchMap = new Map<string, { branch: string; count: number; totalQty: number; totalWeightKg: number }>();
+  const routeStatusMap = new Map<string, number>();
+
+  let totalQty = 0;
+  let totalWeightKg = 0;
+  let totalVolumeM3 = 0;
+
+  for (const item of items) {
+    docSet.add(item.docNo);
+    if (item.routeNo && item.routeNo !== '-') routeSet.add(item.routeNo);
+    totalQty = round2(totalQty + item.movementQty);
+    totalWeightKg = round2(totalWeightKg + item.totalWeightKg);
+    totalVolumeM3 = round2(totalVolumeM3 + item.totalVolumeM3);
+
+    const branchKey = item.branchTo || 'Lainnya';
+    const b = branchMap.get(branchKey) ?? {
+      branch: branchKey,
+      count: 0,
+      totalQty: 0,
+      totalWeightKg: 0,
+    };
+    b.count += 1;
+    b.totalQty = round2(b.totalQty + item.movementQty);
+    b.totalWeightKg = round2(b.totalWeightKg + item.totalWeightKg);
+    branchMap.set(branchKey, b);
+
+    const rsKey = item.routeStatus && item.routeStatus !== '-' ? item.routeStatus : 'Tanpa Route';
+    routeStatusMap.set(rsKey, (routeStatusMap.get(rsKey) ?? 0) + 1);
+  }
+
+  return {
+    totalLines: items.length,
+    uniqueDocs: docSet.size,
+    uniqueRoutes: routeSet.size,
+    totalQty,
+    totalWeightKg,
+    totalVolumeM3,
+    byBranchTo: Array.from(branchMap.values()).sort((a, b) => b.totalQty - a.totalQty),
+    byRouteStatus: Array.from(routeStatusMap.entries())
+      .map(([status, count]) => ({ status, count }))
+      .sort((a, b) => b.count - a.count),
+  };
+}
+
+/**
+ * Parses `Tarikan` (6 cols with Area) and `OUT1` (5 cols without Area), skipping trailing `#REF!` rows.
+ */
+export function parseOutstandingCsv(
+  csvText: string,
+  source: OutstandingSource
+): { pulledAt: string; docs: OutstandingDoc[] } {
+  const rows = parseCsv(csvText);
+  let pulledAt = '';
+  let headerIdx = -1;
+
+  for (let i = 0; i < Math.min(rows.length, 8); i++) {
+    const row = rows[i];
+    const foundPulled = extractPulledAtFromRow(row);
+    if (foundPulled && !pulledAt) pulledAt = foundPulled;
+
+    if (
+      headerIdx < 0 &&
+      (row[0] ?? '').trim().toLowerCase() === 'menu' &&
+      (row[3] ?? '').trim().toLowerCase().includes('document')
+    ) {
+      headerIdx = i;
+    }
+  }
+
+  if (headerIdx < 0) headerIdx = 1;
+
+  const docs: OutstandingDoc[] = [];
+  for (let i = headerIdx + 1; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r || r.length < 5) continue;
+    const menu = (r[0] ?? '').trim();
+    const docNo = (r[3] ?? '').trim();
+    if (!menu || !docNo || menu === '#REF!' || docNo === '#REF!') continue;
+
+    const rawArea = source === 'tarikan' ? (r[5] ?? '').trim() : '';
+    const area =
+      rawArea && rawArea !== '#REF!' ? normalizeAreaName(rawArea) : '-';
 
     docs.push({
+      id: `${source}-${i}-${docNo}`,
+      source,
       menu,
-      status,
-      createdBy,
+      status: (r[1] ?? '').trim(),
+      createdBy: (r[2] ?? '').trim(),
       docNo,
-      docDate,
-      area: area || 'Pusat / Tidak Terpetakan',
+      docDate: normalizeSheetDate(r[4]),
+      area,
     });
   }
 
   return { pulledAt, docs };
 }
 
-function normalizeIoType(raw: string): 'AWAL' | 'IN' | 'OUT' | null {
-  const val = raw.trim().toUpperCase();
-  if (val === 'AWAL' || val === 'SA' || val === 'A') return 'AWAL';
-  if (val === 'IN' || val === 'I') return 'IN';
-  if (val === 'OUT' || val === 'O') return 'OUT';
-  return null;
-}
+export function buildOutstandingSummary(docs: OutstandingDoc[]): OutstandingSummary {
+  const byStatusMap = new Map<string, number>();
+  const byMenuMap = new Map<string, number>();
+  const byAreaMap = new Map<string, number>();
 
-function isValidCode(raw: string, namaBahan?: string): boolean {
-  const trimmed = raw.trim();
-  if (trimmed.length === 0 || trimmed === '0' || trimmed.startsWith('#')) return false;
-  if (namaBahan && trimmed.toUpperCase() === namaBahan.trim().toUpperCase()) {
-    return false;
+  for (const d of docs) {
+    byStatusMap.set(d.status || '-', (byStatusMap.get(d.status || '-') ?? 0) + 1);
+    byMenuMap.set(d.menu || '-', (byMenuMap.get(d.menu || '-') ?? 0) + 1);
+    byAreaMap.set(d.area || 'Lainnya', (byAreaMap.get(d.area || 'Lainnya') ?? 0) + 1);
   }
-  return true;
+
+  const toSorted = <K extends string>(m: Map<string, number>, keyName: K) =>
+    Array.from(m.entries())
+      .map(([k, count]) => ({ [keyName]: k, count }) as Record<K, string> & { count: number })
+      .sort((a, b) => b.count - a.count);
+
+  return {
+    total: docs.length,
+    byStatus: toSorted(byStatusMap, 'status'),
+    byMenu: toSorted(byMenuMap, 'menu'),
+    byArea: toSorted(byAreaMap, 'area'),
+  };
 }
 
-export function parseBranchInputCsv(
-  csvText: string,
-  branch: BranchName,
-  category: CategoryType,
-  globalNameToCode?: Map<string, string>
-): {
-  aggregated: BranchAggregatedItem[];
-  transactions: BranchTransaction[];
-  trackedLocators: Set<string>;
-} {
+/**
+ * Parses `CO` (Monitor Status SJ, 26 cols, R4 header):
+ * Area(0), Marketing Group(1), Locator(2), Tanggal SO(3), Promised Date(4), Sales Order(5),
+ * Business Partner(6), No Po(7), Tanggal SJ(8), Surat Jalan(9), PIC(10), Category(11), Type(12),
+ * Kode Barang(13), Nama(14), Volume(15), SJ Draft(16), SJ InProgress(17), Route Draft(18),
+ * Route Complete(19), SJ Complete(20), E-POD(21), POD(22), Total Volume(23), Faktur(24), Shipment Location(25)
+ */
+export function parseCoCsv(csvText: string): { dateRange: string; items: CoItem[] } {
   const rows = parseCsv(csvText);
-  const localNameToCode = new Map<string, string>();
-  let mdyEvidence = 0;
-  let dmyEvidence = 0;
+  let fromDate = '';
+  let toDate = '';
+  let headerIdx = -1;
 
-  // First pass: learn local Nama Bahan -> Kode mappings & detect numeric date locale (MDY vs DMY)
-  for (let i = 1; i < rows.length; i++) {
-    const r = rows[i];
-    if (r.length < 6) continue;
-    const rawDate = (r[0] ?? '').trim();
-    const numDate = /^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$/.exec(rawDate);
-    if (numDate) {
-      const p1 = Number(numDate[1]);
-      const p2 = Number(numDate[2]);
-      if (p2 > 12 && p1 <= 12) mdyEvidence++;
-      else if (p1 > 12 && p2 <= 12) dmyEvidence++;
-    }
-    if (r.length < 10) continue;
-    const locator = (r[5] ?? '').trim();
-    if (locator && isExcludedLocatorForCategory(locator, category)) continue;
-    const nama = (r[1] ?? '').trim();
-    const kode = (r[9] ?? '').trim();
-    if (nama && isValidCode(kode, nama) && !localNameToCode.has(nama.toUpperCase())) {
-      localNameToCode.set(nama.toUpperCase(), kode);
+  for (let i = 0; i < Math.min(rows.length, 10); i++) {
+    const row = rows[i];
+    const joined = row.map((c) => (c ?? '').trim()).join(' ');
+    const fromM = /Dari Tanggal SJ\s*:\s*([^\s,]+)/i.exec(joined);
+    if (fromM) fromDate = fromM[1];
+    const toM = /Sampai Tanggal SJ\s*:\s*([^\s,]+)/i.exec(joined);
+    if (toM) toDate = toM[1];
+
+    if (
+      (row[0] ?? '').trim().toLowerCase() === 'area' &&
+      (row[5] ?? '').trim().toLowerCase() === 'sales order'
+    ) {
+      headerIdx = i;
+      break;
     }
   }
 
-  const preferMdy = mdyEvidence > dmyEvidence;
-  const aggMap = new Map<string, BranchAggregatedItem>();
-  const transactions: BranchTransaction[] = [];
-  const trackedLocators = new Set<string>();
+  if (headerIdx < 0) headerIdx = 4;
 
-  for (let i = 1; i < rows.length; i++) {
+  const isMarked = (val: string | undefined) => {
+    const s = (val ?? '').trim().toLowerCase();
+    if (!s) return false;
+    return !['-', '0', 'n', 'no', 'false', 'tidak', 'null'].includes(s);
+  };
+
+  const items: CoItem[] = [];
+  for (let i = headerIdx + 1; i < rows.length; i++) {
     const r = rows[i];
-    if (r.length < 6) continue;
+    if (!r || r.length < 16) continue;
+    const area = (r[0] ?? '').trim();
+    const salesOrder = (r[5] ?? '').trim();
+    if (!area || !salesOrder) continue;
 
-    const ioType = normalizeIoType(r[4] ?? '');
-    if (!ioType) continue;
+    const sjDraft = (r[16] ?? '').trim();
+    const sjInProgress = (r[17] ?? '').trim();
+    const routeDraft = (r[18] ?? '').trim();
+    const routeComplete = (r[19] ?? '').trim();
+    const sjComplete = (r[20] ?? '').trim();
+    const ePod = (r[21] ?? '').trim();
+    const pod = (r[22] ?? '').trim();
+    const faktur = (r[24] ?? '').trim();
 
-    const date = (r[0] ?? '').trim();
-    const namaBahan = (r[1] ?? '').trim();
-    const qty = parseSmartNumber(r[2]);
-    const uomRaw = (r[3] ?? '').trim();
-    const uom = uomRaw === '0' || uomRaw.startsWith('#') ? '' : uomRaw;
-    const locator = (r[5] ?? '').trim();
-    const locatorTo = (r[6] ?? '').trim();
-    const docNo = (r[7] ?? '').trim();
-    const keterangan = (r[8] ?? '').trim();
-    const rawKode = (r[9] ?? '').trim();
-    let kode = rawKode;
-
-    if (!locator || isExcludedLocatorForCategory(locator, category)) continue;
-
-    if (!isValidCode(kode, namaBahan)) {
-      const upperName = namaBahan.toUpperCase();
-      kode =
-        localNameToCode.get(upperName) ??
-        globalNameToCode?.get(upperName) ??
-        (isValidCode(rawKode) ? rawKode : namaBahan ? `NAME:${upperName}` : '');
-    }
-
-    if (!kode) continue;
-
-    trackedLocators.add(locator);
-
-    transactions.push({
-      branch,
-      category,
-      date,
-      namaBahan,
-      qty,
-      uom,
-      ioType,
-      locator,
-      locatorTo,
-      docNo,
-      keterangan,
-      kode,
+    items.push({
+      id: `co-${i}-${salesOrder}-${(r[9] ?? '').trim()}-${(r[13] ?? '').trim()}`,
+      area,
+      areaNormalized: normalizeAreaName(area),
+      marketingGroup: (r[1] ?? '').trim(),
+      locator: (r[2] ?? '').trim(),
+      soDate: normalizeSheetDate(r[3]),
+      promisedDate: normalizeSheetDate(r[4]),
+      salesOrder,
+      businessPartner: (r[6] ?? '').trim(),
+      poNo: (r[7] ?? '').trim(),
+      sjDate: normalizeSheetDate(r[8]),
+      suratJalan: (r[9] ?? '').trim(),
+      pic: (r[10] ?? '').trim(),
+      category: (r[11] ?? '').trim(),
+      type: (r[12] ?? '').trim(),
+      kodeBarang: (r[13] ?? '').trim(),
+      nama: (r[14] ?? '').trim(),
+      volume: round2(parseSmartNumber(r[15])),
+      sjDraft,
+      sjInProgress,
+      routeDraft,
+      routeComplete,
+      sjComplete,
+      ePod,
+      pod,
+      totalVolume: round2(parseSmartNumber(r[23])),
+      faktur,
+      shipmentLocation: (r[25] ?? '').trim(),
+      isSjComplete: isMarked(sjComplete),
+      isPodComplete: isMarked(pod) || isMarked(ePod),
+      isFakturReady: isMarked(faktur),
     });
-
-    const key = `${locator.toUpperCase()}::${kode.toUpperCase()}`;
-    let existing = aggMap.get(key);
-    if (!existing) {
-      existing = {
-        branch,
-        category,
-        locator,
-        kode,
-        namaBahan,
-        uom,
-        awal: 0,
-        masuk: 0,
-        keluar: 0,
-        stokInput: 0,
-        txCount: 0,
-        lastDate: date,
-      };
-      aggMap.set(key, existing);
-    }
-
-    if (!existing.namaBahan && namaBahan) existing.namaBahan = namaBahan;
-    if (!existing.uom && uom) existing.uom = uom;
-    if (date) existing.lastDate = pickLatestDate(existing.lastDate, date, preferMdy);
-    existing.txCount += 1;
-
-    if (ioType === 'AWAL') existing.awal = round2(existing.awal + qty);
-    else if (ioType === 'IN') existing.masuk = round2(existing.masuk + qty);
-    else if (ioType === 'OUT') existing.keluar = round2(existing.keluar + qty);
   }
 
-  for (const item of aggMap.values()) {
-    item.stokInput = round2(item.awal + item.masuk - item.keluar);
+  const dateRange =
+    fromDate && toDate
+      ? fromDate === toDate
+        ? fromDate
+        : `${fromDate} s/d ${toDate}`
+      : fromDate || toDate || '-';
+
+  return { dateRange, items };
+}
+
+export function analyzeCoData(items: CoItem[]): CoSummary {
+  const soSet = new Set<string>();
+  const sjSet = new Set<string>();
+  const areaMap = new Map<
+    string,
+    { area: string; count: number; sjCompleteCount: number; podCompleteCount: number; totalVolume: number }
+  >();
+
+  let sjDraftCount = 0;
+  let sjInProgressCount = 0;
+  let sjCompleteCount = 0;
+  let podCompleteCount = 0;
+  let ePodCount = 0;
+  let fakturCount = 0;
+  let totalVolume = 0;
+
+  const isMarked = (val: string | undefined) => {
+    const s = (val ?? '').trim().toLowerCase();
+    if (!s) return false;
+    return !['-', '0', 'n', 'no', 'false', 'tidak', 'null'].includes(s);
+  };
+
+  for (const item of items) {
+    if (item.salesOrder) soSet.add(item.salesOrder);
+    if (item.suratJalan) sjSet.add(item.suratJalan);
+    if (isMarked(item.sjDraft)) sjDraftCount += 1;
+    if (isMarked(item.sjInProgress)) sjInProgressCount += 1;
+    if (item.isSjComplete) sjCompleteCount += 1;
+    if (item.isPodComplete) podCompleteCount += 1;
+    if (isMarked(item.ePod)) ePodCount += 1;
+    if (item.isFakturReady) fakturCount += 1;
+    totalVolume = round2(totalVolume + item.totalVolume);
+
+    const aKey = item.areaNormalized || 'Lainnya';
+    const cur = areaMap.get(aKey) ?? {
+      area: aKey,
+      count: 0,
+      sjCompleteCount: 0,
+      podCompleteCount: 0,
+      totalVolume: 0,
+    };
+    cur.count += 1;
+    if (item.isSjComplete) cur.sjCompleteCount += 1;
+    if (item.isPodComplete) cur.podCompleteCount += 1;
+    cur.totalVolume = round2(cur.totalVolume + item.totalVolume);
+    areaMap.set(aKey, cur);
   }
 
   return {
-    aggregated: Array.from(aggMap.values()),
-    transactions,
-    trackedLocators,
+    totalRows: items.length,
+    uniqueSoCount: soSet.size,
+    uniqueSjCount: sjSet.size,
+    sjDraftCount,
+    sjInProgressCount,
+    sjCompleteCount,
+    podCompleteCount,
+    ePodCount,
+    fakturCount,
+    totalVolume,
+    byArea: Array.from(areaMap.values()).sort((a, b) => b.count - a.count),
   };
 }
 
-export function classifyStockStatus(selisih: number): StockStatus {
-  if (Math.abs(selisih) < 0.01) return 'sesuai';
-  return selisih > 0 ? 'surplus_input' : 'minus_input';
-}
+/**
+ * Parses `MMR_iDempiere` (10 cols, R2 header):
+ * Locator(0), PO No(1), Date Ordered(2), Movement Date(3), MMR No(4),
+ * Business Partner(5), UOM(6), Product(7), Quantity(8), SO No(9)
+ */
+export function parseMmrCsv(csvText: string): { paramRange: string; items: MmrItem[] } {
+  const rows = parseCsv(csvText);
+  let paramRange = '';
+  let headerIdx = -1;
 
-export interface BranchCategoryInputResult {
-  branch: BranchName;
-  category: CategoryType;
-  aggregated: BranchAggregatedItem[];
-  transactions: BranchTransaction[];
-  trackedLocators: Set<string>;
-  available: boolean;
-  error?: string;
-}
-
-export function buildReconciliation(
-  branchResults: BranchCategoryInputResult[],
-  mts2Items: Mts2Item[],
-  outstandingDocs: OutstandingDoc[]
-): {
-  reconciliation: ReconciliationItem[];
-  branchHealth: BranchHealth[];
-} {
-  // Index MTS2 by (locator, searchKey) — aggregate if multiple rows share same locator+searchKey
-  const mtsByLocKey = new Map<
-    string,
-    {
-      area: string;
-      locator: string;
-      searchKey: string;
-      name: string;
-      uom: string;
-      whType: string;
-      whGroup: string;
-      lastQty: number;
-    }
-  >();
-
-  // Track which branch + category owns each locator so MTS2 items missing from branch sheet are surfaced without double-counting across categories
-  const locatorBranches = new Map<
-    string,
-    { branch: BranchName; categories: Map<CategoryType, number> }
-  >();
-
-  for (const res of branchResults) {
-    const countsByLoc = new Map<string, number>();
-    for (const item of res.aggregated) {
-      const upperLoc = item.locator.toUpperCase();
-      countsByLoc.set(upperLoc, (countsByLoc.get(upperLoc) ?? 0) + 1);
-    }
-
-    for (const loc of res.trackedLocators) {
-      if (isExcludedLocatorForCategory(loc, res.category)) continue;
-      const upperLoc = loc.toUpperCase();
-      let entry = locatorBranches.get(upperLoc);
-      if (!entry) {
-        entry = { branch: res.branch, categories: new Map<CategoryType, number>() };
-        locatorBranches.set(upperLoc, entry);
-      }
-      if (entry.branch === res.branch) {
-        entry.categories.set(res.category, countsByLoc.get(upperLoc) ?? 0);
-      }
-    }
-  }
-
-  for (const m of mts2Items) {
-    const lk = `${m.locator.toUpperCase()}::${m.searchKey.toUpperCase()}`;
-    const existing = mtsByLocKey.get(lk);
-    if (existing) {
-      existing.lastQty = round2(existing.lastQty + m.lastQty);
-    } else {
-      mtsByLocKey.set(lk, {
-        area: m.area,
-        locator: m.locator,
-        searchKey: m.searchKey,
-        name: m.name,
-        uom: m.uom,
-        whType: m.whType,
-        whGroup: m.whGroup,
-        lastQty: round2(m.lastQty),
-      });
-    }
-  }
-
-  const reconciliation: ReconciliationItem[] = [];
-  // Track (branch, locator, kode) across ALL categories so shared locators never emit duplicate MTS2-only rows
-  const seenBranchLocKey = new Set<string>();
-
-  // 1. All items from Branch Input sheets matched against MTS2
-  for (const res of branchResults) {
-    for (const item of res.aggregated) {
-      if (isExcludedLocatorForCategory(item.locator, res.category)) continue;
-      const lk = `${item.locator.toUpperCase()}::${item.kode.toUpperCase()}`;
-      const uniq = `${res.branch}::${res.category}::${lk}`;
-      seenBranchLocKey.add(`${res.branch}::${lk}`);
-
-      const mts = mtsByLocKey.get(lk);
-      const stokSistem = mts ? mts.lastQty : 0;
-      const selisih = round2(item.stokInput - stokSistem);
-      const absSelisih = round2(Math.abs(selisih));
-
-      reconciliation.push({
-        id: uniq,
-        branch: res.branch,
-        category: res.category,
-        locator: item.locator,
-        kode: item.kode,
-        namaBahan: item.namaBahan || mts?.name || item.kode,
-        uom: item.uom || mts?.uom || '',
-        awal: item.awal,
-        masuk: item.masuk,
-        keluar: item.keluar,
-        stokInput: item.stokInput,
-        stokSistem,
-        selisih,
-        absSelisih,
-        status: classifyStockStatus(selisih),
-        whType: mts?.whType || 'Belum Terpetakan di MTS2',
-        whGroup: mts?.whGroup || '',
-        txCount: item.txCount,
-        lastDate: item.lastDate,
-      });
-    }
-  }
-
-  const pickCategoryForUnmatchedMts = (
-    mts: { locator: string; searchKey: string; whType: string },
-    categories: Map<CategoryType, number>
-  ): CategoryType | null => {
-    const validEntries = Array.from(categories.entries()).filter(
-      ([cat]) => !isExcludedLocatorForCategory(mts.locator, cat)
-    );
-    if (validEntries.length === 0) return null;
-    if (validEntries.length === 1) return validEntries[0][0];
-
-    const upperKey = mts.searchKey.toUpperCase();
-    const upperWh = mts.whType.toUpperCase();
-    const upperLoc = mts.locator.toUpperCase();
-
-    if (upperLoc.includes('TIMBANG') && categories.has('manufacturing')) {
-      return 'manufacturing';
+  for (let i = 0; i < Math.min(rows.length, 8); i++) {
+    const row = rows[i];
+    if ((row[1] ?? '').trim().toLowerCase().includes('movement date') && row[3]) {
+      paramRange = (row[3] ?? '').trim();
     }
     if (
-      categories.has('raw_material') &&
-      (upperKey.startsWith('BB-BBK') ||
-        upperKey.startsWith('BB-BJ') ||
-        upperKey.startsWith('BB-MASTER') ||
-        upperWh.includes('WIP'))
+      (row[0] ?? '').trim().toLowerCase() === 'locator' &&
+      (row[4] ?? '').trim().toLowerCase() === 'mmr no'
     ) {
-      return 'raw_material';
+      headerIdx = i;
+      break;
     }
+  }
 
-    const priority: Record<CategoryType, number> = {
-      raw_material: 3,
-      manufacturing: 2,
-      accessories: 1,
-    };
-    validEntries.sort((a, b) => b[1] - a[1] || priority[b[0]] - priority[a[0]]);
-    return validEntries[0][0];
-  };
+  if (headerIdx < 0) headerIdx = 2;
 
-  // 2. Items present in MTS2 on a locator tracked by a branch, with non-zero Last Qty, missing from all branch sheets
-  for (const [lk, mts] of mtsByLocKey.entries()) {
-    const owner = locatorBranches.get(mts.locator.toUpperCase());
-    if (!owner) continue;
-    if (seenBranchLocKey.has(`${owner.branch}::${lk}`)) continue;
-    if (Math.abs(mts.lastQty) < 0.01) continue;
+  const items: MmrItem[] = [];
+  for (let i = headerIdx + 1; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r || r.length < 9) continue;
+    const locator = (r[0] ?? '').trim();
+    const mmrNo = (r[4] ?? '').trim();
+    if (!locator || locator.startsWith('Σ') || !mmrNo) continue;
 
-    const targetCategory = pickCategoryForUnmatchedMts(mts, owner.categories);
-    if (!targetCategory) continue;
-
-    const uniq = `${owner.branch}::${targetCategory}::${lk}`;
-    seenBranchLocKey.add(`${owner.branch}::${lk}`);
-
-    const selisih = round2(0 - mts.lastQty);
-    reconciliation.push({
-      id: uniq,
-      branch: owner.branch,
-      category: targetCategory,
-      locator: mts.locator,
-      kode: mts.searchKey,
-      namaBahan: mts.name || mts.searchKey,
-      uom: mts.uom,
-      awal: 0,
-      masuk: 0,
-      keluar: 0,
-      stokInput: 0,
-      stokSistem: mts.lastQty,
-      selisih,
-      absSelisih: round2(Math.abs(selisih)),
-      status: classifyStockStatus(selisih),
-      whType: mts.whType,
-      whGroup: mts.whGroup,
-      txCount: 0,
-      lastDate: '',
+    items.push({
+      id: `mmr-${i}-${mmrNo}-${(r[7] ?? '').trim()}`,
+      locator,
+      areaNormalized: inferAreaFromLocator(locator),
+      poNo: (r[1] ?? '').trim(),
+      dateOrdered: normalizeSheetDate(r[2]),
+      movementDate: normalizeSheetDate(r[3]),
+      mmrNo,
+      businessPartner: (r[5] ?? '').trim(),
+      uom: (r[6] ?? '').trim(),
+      product: (r[7] ?? '').trim(),
+      quantity: round2(parseSmartNumber(r[8])),
+      soNo: (r[9] ?? '').trim(),
     });
   }
 
-  // Sort largest discrepancy first, then branch/kode
-  reconciliation.sort((a, b) => {
-    if (b.absSelisih !== a.absSelisih) return b.absSelisih - a.absSelisih;
-    return a.branch.localeCompare(b.branch) || a.kode.localeCompare(b.kode);
-  });
-
-  // Build per-branch health summary
-  const outstandingByArea = new Map<string, number>();
-  for (const doc of outstandingDocs) {
-    const areaKey = doc.area.trim().toLowerCase();
-    outstandingByArea.set(areaKey, (outstandingByArea.get(areaKey) ?? 0) + 1);
-  }
-
-  const branchHealth: BranchHealth[] = ALL_BRANCHES.map((branch) => {
-    const cfg = BRANCH_CONFIGS.find((b) => b.branch === branch);
-    const branchRes = branchResults.filter((r) => r.branch === branch);
-    const items = reconciliation.filter((r) => r.branch === branch);
-
-    let matchedSku = 0;
-    let discrepancySku = 0;
-    let discrepancyAccessories = 0;
-    let discrepancyRawMaterial = 0;
-    let discrepancyManufacturing = 0;
-    let surplusSku = 0;
-    let minusSku = 0;
-    let totalInputQty = 0;
-    let totalSystemQty = 0;
-    let totalAbsSelisih = 0;
-
-    for (const item of items) {
-      if (item.status === 'sesuai') matchedSku++;
-      else {
-        discrepancySku++;
-        if (item.category === 'accessories') discrepancyAccessories++;
-        else if (item.category === 'raw_material') discrepancyRawMaterial++;
-        else if (item.category === 'manufacturing') discrepancyManufacturing++;
-
-        if (item.status === 'surplus_input') surplusSku++;
-        else minusSku++;
-      }
-      totalInputQty = round2(totalInputQty + item.stokInput);
-      totalSystemQty = round2(totalSystemQty + item.stokSistem);
-      totalAbsSelisih = round2(totalAbsSelisih + item.absSelisih);
-    }
-
-    const locators = Array.from(
-      new Set(branchRes.flatMap((r) => Array.from(r.trackedLocators)))
-    ).sort();
-
-    const txTotal = branchRes.reduce((sum, r) => sum + r.transactions.length, 0);
-    let lastTxDate = '';
-    for (const r of branchRes) {
-      for (const a of r.aggregated) {
-        if (a.lastDate) lastTxDate = pickLatestDate(lastTxDate, a.lastDate);
-      }
-    }
-
-    const fetchErrors = branchRes.filter((r) => r.error).map((r) => r.error as string);
-
-    const acc = branchRes.find((r) => r.category === 'accessories');
-    const rm = branchRes.find((r) => r.category === 'raw_material');
-    const mfg = branchRes.find((r) => r.category === 'manufacturing');
-
-    return {
-      branch,
-      hasAccessories: Boolean(acc && acc.available && (acc.transactions.length > 0 || cfg?.fallbackGids.INPUT)),
-      hasRawMaterial: Boolean(rm && rm.available && rm.transactions.length > 0),
-      hasManufacturing: Boolean(mfg && mfg.available && mfg.transactions.length > 0),
-      totalSku: items.length,
-      matchedSku,
-      discrepancySku,
-      discrepancyAccessories,
-      discrepancyRawMaterial,
-      discrepancyManufacturing,
-      surplusSku,
-      minusSku,
-      totalInputQty,
-      totalSystemQty,
-      totalAbsSelisih,
-      txTotal,
-      outstandingDocsCount: outstandingByArea.get(branch.toLowerCase()) ?? 0,
-      lastTxDate,
-      locators,
-      fetchErrors,
-    };
-  });
-
-  return { reconciliation, branchHealth };
+  return { paramRange, items };
 }
 
-export function classifyPokAuditStatus(
-  lastQty: number,
-  selisih: number,
-  docNo: string
-): PokAuditStatus {
-  const hasStock = Math.abs(lastQty) >= 0.01;
-  const hasMismatch = Math.abs(selisih) >= 0.01;
-  const normalizedDoc = docNo.trim();
-  const hasDoc =
-    normalizedDoc.length > 0 &&
-    normalizedDoc.toLowerCase() !== 'tidak ditemukan';
-
-  if (!hasStock && !hasMismatch) return 'clear';
-  if (hasStock && !hasDoc) return 'tanpa_dokumen';
-  if (hasMismatch) return 'selisih_parsial';
-  return 'siap_terima';
-}
-
-function computeAgingDays(movementDate: string, referenceNow: Date): number | null {
-  const raw = movementDate.trim();
-  if (!raw || raw.toLowerCase() === 'tidak ditemukan') return null;
-  const parsed = new Date(raw.replace(' ', 'T'));
-  if (Number.isNaN(parsed.getTime())) return null;
-  const diffMs = referenceNow.getTime() - parsed.getTime();
-  return Math.max(0, Math.floor(diffMs / (1000 * 60 * 60 * 24)));
-}
-
-export function parsePokCsv(
+/**
+ * Parses `Master_Produk` (15 cols, R0 header):
+ * Kode Produk(0), Nama Produk(1), Satuan(2), Kategori(3),
+ * RPH JKT(4), RPH KRW(5), RPH SMG(6), RPH SBY(7), RPH JBR(8),
+ * RPH PTK(9), RPH BJM(10), RPH PKB(11), RPH MDN(12), RPH PLB(13), RPH MKS(14)
+ */
+export function parseMasterProdukCsv(
   csvText: string,
-  referenceNow: Date = new Date()
-): PokItem[] {
+  mts2SearchKeys?: Set<string>
+): MasterProdukItem[] {
   const rows = parseCsv(csvText);
   if (rows.length < 2) return [];
 
-  const items: PokItem[] = [];
-  for (let i = 1; i < rows.length; i++) {
-    const r = rows[i];
-    if (r.length < 18) continue;
-
-    const locator = (r[0] ?? '').trim();
-    const searchKey = (r[1] ?? '').trim();
-    if (!locator || locator.toLowerCase() === 'sub total' || !searchKey) continue;
-
-    const name = (r[2] ?? '').trim();
-    const uom = (r[3] ?? '').trim();
-    const startQty = parseSmartNumber(r[4]);
-    const mr = parseSmartNumber(r[5]);
-    const crPlus = parseSmartNumber(r[6]);
-    const matToPlus = parseSmartNumber(r[7]);
-    const prodPlus = parseSmartNumber(r[8]);
-    const shipMinus = parseSmartNumber(r[9]);
-    const vendRetMinus = parseSmartNumber(r[10]);
-    const matFromMinus = parseSmartNumber(r[11]);
-    const pMinus = parseSmartNumber(r[12]);
-    const adjPlus = parseSmartNumber(r[13]);
-    const lastQty = round2(parseSmartNumber(r[14]));
-    const moveQty = round2(parseSmartNumber(r[15]));
-    const rawSelisih = (r[16] ?? '').trim();
-    const selisih = rawSelisih
-      ? round2(parseSmartNumber(rawSelisih))
-      : round2(lastQty - moveQty);
-    const docNo = (r[17] ?? '').trim() || 'Tidak Ditemukan';
-    const cabang = (r[18] ?? '').trim() || 'Tidak Terpetakan';
-    const movementDate = (r[19] ?? '').trim() || 'Tidak Ditemukan';
-
-    const auditStatus = classifyPokAuditStatus(lastQty, selisih, docNo);
-    const agingDays = computeAgingDays(movementDate, referenceNow);
-
-    items.push({
-      id: `${locator}::${searchKey}::${i}`,
-      locator,
-      searchKey,
-      name: name || searchKey,
-      uom,
-      startQty,
-      mr,
-      crPlus,
-      matToPlus,
-      prodPlus,
-      shipMinus,
-      vendRetMinus,
-      matFromMinus,
-      pMinus,
-      adjPlus,
-      lastQty,
-      moveQty,
-      selisih,
-      absSelisih: round2(Math.abs(selisih)),
-      docNo,
-      cabang,
-      movementDate,
-      auditStatus,
-      agingDays,
-    });
+  let headerIdx = 0;
+  for (let i = 0; i < Math.min(rows.length, 5); i++) {
+    if ((rows[i][0] ?? '').trim().toLowerCase().includes('kode produk')) {
+      headerIdx = i;
+      break;
+    }
   }
 
-  // Sort critical/mismatched items first, then largest Last Qty
-  const rank: Record<PokAuditStatus, number> = {
-    tanpa_dokumen: 0,
-    selisih_parsial: 1,
-    siap_terima: 2,
-    clear: 3,
-  };
+  const items: MasterProdukItem[] = [];
+  for (let i = headerIdx + 1; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r || r.length < 4) continue;
+    const kodeProduk = (r[0] ?? '').trim();
+    const namaProduk = (r[1] ?? '').trim();
+    if (!kodeProduk && !namaProduk) continue;
 
-  items.sort((a, b) => {
-    if (rank[a.auditStatus] !== rank[b.auditStatus]) {
-      return rank[a.auditStatus] - rank[b.auditStatus];
-    }
-    if (b.absSelisih !== a.absSelisih) return b.absSelisih - a.absSelisih;
-    return Math.abs(b.lastQty) - Math.abs(a.lastQty);
-  });
+    items.push({
+      id: `mp-${i}-${kodeProduk}`,
+      kodeProduk,
+      namaProduk,
+      satuan: (r[2] ?? '').trim(),
+      kategori: (r[3] ?? '').trim(),
+      rphJkt: round2(parseSmartNumber(r[4])),
+      rphKrw: round2(parseSmartNumber(r[5])),
+      rphSmg: round2(parseSmartNumber(r[6])),
+      rphSby: round2(parseSmartNumber(r[7])),
+      rphJbr: round2(parseSmartNumber(r[8])),
+      rphPtk: round2(parseSmartNumber(r[9])),
+      rphBjm: round2(parseSmartNumber(r[10])),
+      rphPkb: round2(parseSmartNumber(r[11])),
+      rphMdn: round2(parseSmartNumber(r[12])),
+      rphPlb: round2(parseSmartNumber(r[13])),
+      rphMks: round2(parseSmartNumber(r[14])),
+      hasSystemStock: mts2SearchKeys ? mts2SearchKeys.has(kodeProduk.toUpperCase()) : false,
+    });
+  }
 
   return items;
 }
 
-export function analyzePokData(items: PokItem[]): PokAnalysisSummary {
-  let hangingSkuCount = 0;
-  let noDocCount = 0;
-  let partialMismatchCount = 0;
-  let readyToReceiveCount = 0;
-  let clearCount = 0;
-  let totalHangingQty = 0;
-  let totalAbsSelisih = 0;
-
-  const agingBuckets = {
-    over14Days: 0,
-    days7To14: 0,
-    under7Days: 0,
-    noDate: 0,
-  };
-
-  const branchMap = new Map<string, PokBranchBreakdown>();
-
-  for (const item of items) {
-    if (item.auditStatus === 'clear') {
-      clearCount++;
-      continue;
-    }
-
-    if (Math.abs(item.lastQty) >= 0.01) {
-      hangingSkuCount++;
-      totalHangingQty = round2(totalHangingQty + item.lastQty);
-    }
-    totalAbsSelisih = round2(totalAbsSelisih + item.absSelisih);
-
-    if (item.auditStatus === 'tanpa_dokumen') noDocCount++;
-    else if (item.auditStatus === 'selisih_parsial') partialMismatchCount++;
-    else if (item.auditStatus === 'siap_terima') readyToReceiveCount++;
-
-    if (item.agingDays === null) agingBuckets.noDate++;
-    else if (item.agingDays > 14) agingBuckets.over14Days++;
-    else if (item.agingDays >= 7) agingBuckets.days7To14++;
-    else agingBuckets.under7Days++;
-
-    let br = branchMap.get(item.cabang);
-    if (!br) {
-      br = {
-        cabang: item.cabang,
-        hangingCount: 0,
-        noDocCount: 0,
-        partialCount: 0,
-        readyCount: 0,
-        totalLastQty: 0,
-        totalAbsSelisih: 0,
+export function buildAreaOverview(params: {
+  areas: string[];
+  mts2Items: Mts2Item[];
+  pokItems: PokItem[];
+  imIpItems: InventoryMoveItem[];
+  imItems: InventoryMoveItem[];
+  tarikanDocs: OutstandingDoc[];
+  coItems: CoItem[];
+}): AreaOverviewRow[] {
+  const map = new Map<string, AreaOverviewRow>();
+  const ensure = (areaName: string): AreaOverviewRow => {
+    const key = normalizeAreaName(areaName) || 'Lainnya';
+    let row = map.get(key);
+    if (!row) {
+      row = {
+        area: key,
+        mts2SkuCount: 0,
+        mts2TotalQty: 0,
+        mts2ZeroCount: 0,
+        mts2NegativeCount: 0,
+        pokHangingCount: 0,
+        pokNoDocCount: 0,
+        pokTotalQty: 0,
+        imIpCount: 0,
+        imRegulerCount: 0,
+        tarikanDocsCount: 0,
+        coRowsCount: 0,
+        coPendingPodCount: 0,
       };
-      branchMap.set(item.cabang, br);
+      map.set(key, row);
     }
-
-    if (Math.abs(item.lastQty) >= 0.01) br.hangingCount++;
-    if (item.auditStatus === 'tanpa_dokumen') br.noDocCount++;
-    else if (item.auditStatus === 'selisih_parsial') br.partialCount++;
-    else if (item.auditStatus === 'siap_terima') br.readyCount++;
-
-    br.totalLastQty = round2(br.totalLastQty + item.lastQty);
-    br.totalAbsSelisih = round2(br.totalAbsSelisih + item.absSelisih);
-  }
-
-  const byBranch = Array.from(branchMap.values()).sort(
-    (a, b) => b.totalAbsSelisih - a.totalAbsSelisih || b.hangingCount - a.hangingCount
-  );
-
-  const topInsights: string[] = [];
-  if (hangingSkuCount === 0) {
-    topInsights.push('Tidak ada stok POK menggantung pada cakupan cabang ini (seluruh saldo POK nol).');
-  } else {
-    topInsights.push(
-      `Terdapat ${hangingSkuCount} item POK menggantung dengan total saldo ${totalHangingQty.toLocaleString('en-US')} unit yang belum tuntas proses penerimaan.`
-    );
-    if (noDocCount > 0) {
-      topInsights.push(
-        `${noDocCount} item memiliki stok menggantung tanpa dokumen Material Movement (MM) — perlu verifikasi segera apakah fisik sudah terkirim atau terjadi salah locator.`
-      );
-    }
-    if (partialMismatchCount > 0) {
-      topInsights.push(
-        `${partialMismatchCount} item memiliki selisih antara Last Qty POK dan Move Qty dokumen MM (indikasi pengiriman parsial atau dokumen belum lengkap).`
-      );
-    }
-    if (readyToReceiveCount > 0) {
-      topInsights.push(
-        `${readyToReceiveCount} item sudah memiliki dokumen MM yang cocok dengan Last Qty dan siap diselesaikan penerimaannya di cabang tujuan.`
-      );
-    }
-    if (byBranch.length > 1) {
-      const topBr = byBranch[0];
-      topInsights.push(
-        `Cabang dengan beban selisih POK tertinggi saat ini adalah ${topBr.cabang} (${topBr.hangingCount} item menggantung, total selisih ${topBr.totalAbsSelisih.toLocaleString('en-US')}).`
-      );
-    }
-    if (agingBuckets.over14Days > 0) {
-      topInsights.push(
-        `${agingBuckets.over14Days} item transit POK telah berusia lebih dari 14 hari sejak Movement Date dan berisiko menjadi stok macet.`
-      );
-    }
-  }
-
-  return {
-    totalActiveRows: items.length,
-    hangingSkuCount,
-    noDocCount,
-    partialMismatchCount,
-    readyToReceiveCount,
-    clearCount,
-    totalHangingQty,
-    totalAbsSelisih,
-    agingBuckets,
-    byBranch,
-    topInsights,
+    return row;
   };
-}
 
-export function buildOverviewInsights(
-  branchHealth: BranchHealth[],
-  reconciliation: ReconciliationItem[],
-  pokSummary: PokAnalysisSummary
-): string[] {
-  const insights: string[] = [];
-  const mismatchItems = reconciliation.filter((r) => r.status !== 'sesuai');
+  for (const area of params.areas) {
+    if (area) ensure(area);
+  }
 
-  if (mismatchItems.length === 0) {
-    insights.push(
-      'Seluruh stok inputan cabang pada cakupan ini sudah sinkron 100% dengan Last Qty Bot MTS2.'
-    );
-  } else {
-    if (branchHealth.length > 1) {
-      const inputStats = new Map<
-        string,
-        { acc: number; rm: number; mfg: number; total: number; abs: number }
-      >();
-      for (const r of mismatchItems) {
-        if (r.txCount === 0) continue;
-        const cur = inputStats.get(r.branch) ?? {
-          acc: 0,
-          rm: 0,
-          mfg: 0,
-          total: 0,
-          abs: 0,
-        };
-        cur.total += 1;
-        cur.abs += r.absSelisih;
-        if (r.category === 'accessories') cur.acc += 1;
-        else if (r.category === 'raw_material') cur.rm += 1;
-        else cur.mfg += 1;
-        inputStats.set(r.branch, cur);
-      }
+  for (const m of params.mts2Items) {
+    const row = ensure(m.area);
+    row.mts2SkuCount += 1;
+    row.mts2TotalQty = round2(row.mts2TotalQty + m.lastQty);
+    if (Math.abs(m.lastQty) < 0.01) row.mts2ZeroCount += 1;
+    if (m.lastQty < -0.01) row.mts2NegativeCount += 1;
+  }
 
-      const topEntry = Array.from(inputStats.entries()).sort(
-        (a, b) => b[1].abs - a[1].abs
-      )[0];
-      if (topEntry && topEntry[1].total > 0) {
-        const [branchName, st] = topEntry;
-        insights.push(
-          `Cabang dengan ketimpangan inputan tertinggi adalah ${branchName} (${st.total} SKU selisih: Acc ${st.acc}, RM ${st.rm}, MFG ${st.mfg}; selisih abs ${round2(st.abs).toLocaleString('en-US')}).`
-        );
-      }
-    }
+  for (const p of params.pokItems) {
+    if (p.auditStatus === 'clear') continue;
+    const row = ensure(p.cabang);
+    row.pokHangingCount += 1;
+    row.pokTotalQty = round2(row.pokTotalQty + p.lastQty);
+    if (p.auditStatus === 'tanpa_dokumen') row.pokNoDocCount += 1;
+  }
 
-    const mts2Only = mismatchItems.filter((r) => r.txCount === 0);
-    if (mts2Only.length > 0) {
-      const vol = round2(mts2Only.reduce((s, r) => s + r.absSelisih, 0));
-      insights.push(
-        `${mts2Only.length} SKU tercatat di Bot MTS2 (total ${vol.toLocaleString('en-US')} unit) namun belum pernah diinput di sheet cabang — kemungkinan saldo awal/masuk belum dicatat atau locator berbeda.`
-      );
-    }
+  for (const im of params.imIpItems) {
+    ensure(im.branchTo || im.branchFrom).imIpCount += 1;
+  }
 
-    const unmappedInput = mismatchItems.filter(
-      (r) =>
-        r.txCount > 0 &&
-        (r.whType === 'Belum Terpetakan di MTS2' || r.kode.startsWith('NAME:'))
-    );
-    if (unmappedInput.length > 0) {
-      insights.push(
-        `${unmappedInput.length} SKU yang diinput cabang belum cocok dengan Search Key Bot MTS2 (kode kosong, tertulis nama bahan, atau selisih penulisan kode) — periksa kolom Kode pada sheet cabang.`
-      );
+  for (const im of params.imItems) {
+    ensure(im.branchTo || im.branchFrom).imRegulerCount += 1;
+  }
+
+  for (const d of params.tarikanDocs) {
+    if (d.area && d.area !== 'Semua Area') {
+      ensure(d.area).tarikanDocsCount += 1;
     }
   }
 
-  if (pokSummary.noDocCount > 0 || pokSummary.agingBuckets.over14Days > 0) {
-    insights.push(
-      `Audit Update MTS POK mendeteksi ${pokSummary.hangingSkuCount} item transit menggantung, termasuk ${pokSummary.noDocCount} SKU tanpa dokumen MM dan ${pokSummary.agingBuckets.over14Days} SKU berusia > 14 hari.`
-    );
+  for (const c of params.coItems) {
+    const row = ensure(c.areaNormalized);
+    row.coRowsCount += 1;
+    if (!c.isPodComplete) row.coPendingPodCount += 1;
   }
 
-  return insights;
+  return Array.from(map.values()).sort(
+    (a, b) => b.mts2SkuCount - a.mts2SkuCount || b.pokHangingCount - a.pokHangingCount
+  );
 }
 
+export function buildOverviewInsights(params: {
+  areaOverview: AreaOverviewRow[];
+  pokSummary: PokAnalysisSummary;
+  imIpSummary: InventoryMoveSummary;
+  coSummary: CoSummary;
+  tarikanSummary: OutstandingSummary;
+  mts2UnregisteredCount: number;
+  selectedArea: string;
+}): OverviewInsight[] {
+  const insights: OverviewInsight[] = [];
+
+  if (params.pokSummary.noDocCount > 0) {
+    const topBranch = [...params.pokSummary.byBranch].sort(
+      (a, b) => b.noDocRows - a.noDocRows
+    )[0];
+    insights.push({
+      id: 'pok-no-doc',
+      severity: 'critical',
+      title: `${params.pokSummary.noDocCount} baris stok POK belum memiliki dokumen MM`,
+      detail: topBranch
+        ? `${topBranch.cabang} menyumbang ${topBranch.noDocRows} baris tanpa dokumen dari total ${params.pokSummary.hangingSkuCount} baris POK menggantung (${params.pokSummary.linkedToImIpCount} sudah terdeteksi di IM_IP).`
+        : 'Periksa tab Update MTS POK untuk menyelesaikan dokumen penerimaan.',
+      area: topBranch?.cabang,
+      targetTab: 'pok',
+    });
+  }
+
+  if (params.coSummary.totalRows > 0 && params.coSummary.podCompleteCount < params.coSummary.totalRows) {
+    const pendingPod = params.coSummary.totalRows - params.coSummary.podCompleteCount;
+    insights.push({
+      id: 'co-pending-pod',
+      severity: 'warning',
+      title: `${pendingPod} baris Surat Jalan (CO) belum tercatat POD lengkap`,
+      detail: `Dari ${params.coSummary.totalRows} baris CO (${params.coSummary.uniqueSjCount} SJ unik), ${params.coSummary.sjCompleteCount} sudah SJ Complete dan ${params.coSummary.podCompleteCount} sudah POD/E-POD.`,
+      targetTab: 'co',
+    });
+  }
+
+  if (params.imIpSummary.totalLines > 0) {
+    const topDest = params.imIpSummary.byBranchTo[0];
+    insights.push({
+      id: 'im-ip-transit',
+      severity: 'info',
+      title: `${params.imIpSummary.uniqueDocs} dokumen Inventory Move Pengepokan (IM_IP) In Progress`,
+      detail: topDest
+        ? `Tujuan terbesar: ${topDest.branch} (${topDest.count} baris, ${Math.round(topDest.totalWeightKg).toLocaleString('id-ID')} kg) pada ${params.imIpSummary.uniqueRoutes} route pengiriman.`
+        : `Total ${params.imIpSummary.totalLines} baris pengepokan sedang berjalan.`,
+      area: topDest?.branch,
+      targetTab: 'im',
+    });
+  }
+
+  if (params.mts2UnregisteredCount > 0 && (!params.selectedArea || params.selectedArea === 'ALL')) {
+    insights.push({
+      id: 'mts2-master-gap',
+      severity: 'warning',
+      title: `${params.mts2UnregisteredCount} SKU di MTS2 belum terdaftar di Master_Produk`,
+      detail: 'Terdapat Search Key pada tarikan MTS2 yang tidak ditemukan pada tabel referensi Master_Produk (Kode Produk).',
+      targetTab: 'master',
+    });
+  }
+
+  if (params.tarikanSummary.total > 0 && insights.length < 4) {
+    const topMenu = params.tarikanSummary.byMenu[0];
+    insights.push({
+      id: 'tarikan-outstanding',
+      severity: 'info',
+      title: `${params.tarikanSummary.total} dokumen outstanding aktif pada sheet Tarikan`,
+      detail: topMenu
+        ? `Didominasi menu ${topMenu.menu} (${topMenu.count} dokumen Draft/In Progress).`
+        : 'Pantau antrean dokumen Draft dan In Progress pada menu Outstanding.',
+      targetTab: 'outstanding',
+    });
+  }
+
+  return insights.slice(0, 4);
+}
+
+export function matchesAreaQuery<T>(
+  items: T[],
+  areaFilter: string,
+  getArea: (item: T) => string | undefined | null
+): T[] {
+  if (!areaFilter || areaFilter === 'ALL') return items;
+  return items.filter((item) => areaMatchesFilter(getArea(item), areaFilter));
+}

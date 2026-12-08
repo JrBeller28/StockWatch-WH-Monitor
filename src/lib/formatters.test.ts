@@ -1,122 +1,95 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
+import test from 'node:test';
 import {
-  buildReconciliationCsv,
-  filterReconciliation,
+  buildMts2Csv,
+  filterMts2Items,
   formatNumber,
   formatSignedNumber,
-  statusLabel,
+  pokStatusLabel,
 } from './formatters';
-import type { ReconciliationItem } from './types';
+import type { Mts2Item } from './types';
 
-const sampleItems: ReconciliationItem[] = [
+const SAMPLE_MTS2: Mts2Item[] = [
   {
     id: '1',
-    branch: 'Jakarta',
-    category: 'accessories',
-    locator: 'AMT-JKT A2',
-    kode: 'BB-PE-BENANG',
-    namaBahan: 'BENANG',
-    uom: 'Roll',
-    awal: 794,
-    masuk: 816,
-    keluar: 300,
-    stokInput: 1310,
-    stokSistem: 1310,
-    selisih: 0,
-    absSelisih: 0,
-    status: 'sesuai',
-    whType: '21-RM ACC',
-    whGroup: 'SCM',
-    txCount: 3,
-    lastDate: '25-Nov-2026',
+    whGroup: 'GOODSTOCK',
+    whType: '10-FG',
+    area: 'Jakarta',
+    locator: 'AMT-JKT-01',
+    parentGroup: 'ATAP',
+    classification: 'SKU',
+    searchKey: 'SKU-B',
+    name: 'Atap B',
+    uom: 'LBR',
+    startQty: 0,
+    mrExternal: 0,
+    mrInternal: 0,
+    crPlus: 0,
+    matToPlus: 0,
+    prodPlus: 0,
+    shipExtMinus: 0,
+    shipIntMinus: 0,
+    vendRetMinus: 0,
+    matFromMinus: 0,
+    pMinus: 0,
+    adjPlus: 0,
+    internalUse: 0,
+    lastQty: -5,
   },
   {
     id: '2',
-    branch: 'Surabaya',
-    category: 'raw_material',
-    locator: 'SBY-SBY A11',
-    kode: 'BB-BBK-BHN1',
-    namaBahan: 'Bubuk Bahan 1, Beige',
-    uom: 'Kg',
-    awal: 500,
-    masuk: 100,
-    keluar: 50,
-    stokInput: 550,
-    stokSistem: 500,
-    selisih: 50,
-    absSelisih: 50,
-    status: 'surplus_input',
-    whType: '30-WIP',
-    whGroup: 'SCM',
-    txCount: 4,
-    lastDate: '25-Nov-2026',
-  },
-  {
-    id: '3',
-    branch: 'Surabaya',
-    category: 'manufacturing',
-    locator: 'SBY-SBY TIMBANG',
-    kode: 'BB-BBK-HT',
-    namaBahan: 'Bubuk Hitam',
-    uom: 'Kg',
-    awal: 100,
-    masuk: 0,
-    keluar: 20,
-    stokInput: 80,
-    stokSistem: 120,
-    selisih: -40,
-    absSelisih: 40,
-    status: 'minus_input',
-    whType: '30-WIP',
-    whGroup: 'SCM',
-    txCount: 2,
-    lastDate: '25-Nov-2026',
+    whGroup: 'GOODSTOCK',
+    whType: '21-RM',
+    area: 'Jakarta',
+    locator: 'AMT-JKT-02',
+    parentGroup: 'COIL',
+    classification: 'RM',
+    searchKey: 'SKU-A',
+    name: 'Coil A',
+    uom: 'KG',
+    startQty: 100,
+    mrExternal: 0,
+    mrInternal: 0,
+    crPlus: 0,
+    matToPlus: 0,
+    prodPlus: 0,
+    shipExtMinus: 0,
+    shipIntMinus: 0,
+    vendRetMinus: 0,
+    matFromMinus: 0,
+    pMinus: 0,
+    adjPlus: 0,
+    internalUse: 0,
+    lastQty: 120,
   },
 ];
 
-test('formatNumber and formatSignedNumber format cleanly', () => {
-  assert.equal(formatNumber(1310), '1,310');
-  assert.equal(formatNumber(180.75), '180.75');
-  assert.equal(formatSignedNumber(50), '+50');
-  assert.equal(formatSignedNumber(-40.25), '-40.25');
+test('formatters format numbers, signed numbers, and POK status labels', () => {
+  assert.equal(formatSignedNumber(15), '+15');
+  assert.equal(formatSignedNumber(-3), '-3');
   assert.equal(formatSignedNumber(0), '0');
-  assert.equal(statusLabel('surplus_input'), 'Surplus Input');
+  assert.ok(formatNumber(1200).includes('1.200'));
+  assert.equal(pokStatusLabel('tanpa_dokumen'), 'Tanpa Dokumen MM');
 });
 
-test('filterReconciliation filters by branch, category, status, and search query', () => {
-  const sbyOnly = filterReconciliation(sampleItems, {
-    branch: 'Surabaya',
-    category: 'ALL',
-    status: 'ALL',
-    locator: 'ALL',
-    search: '',
-  });
-  assert.equal(sbyOnly.length, 2);
+test('filterMts2Items filters by stock status, WH type, unregistered SKUs, and sorts', () => {
+  const masterSet = new Set(['SKU-A']);
 
-  const discrepancies = filterReconciliation(sampleItems, {
-    branch: 'ALL',
-    category: 'ALL',
-    status: 'DISCREPANCY',
-    locator: 'ALL',
-    search: '',
-  });
-  assert.equal(discrepancies.length, 2);
+  const negatives = filterMts2Items(SAMPLE_MTS2, { stockFilter: 'NEGATIVE' });
+  assert.equal(negatives.length, 1);
+  assert.equal(negatives[0].searchKey, 'SKU-B');
 
-  const searchRes = filterReconciliation(sampleItems, {
-    branch: 'ALL',
-    category: 'ALL',
-    status: 'ALL',
-    locator: 'ALL',
-    search: 'timbang',
+  const unregistered = filterMts2Items(SAMPLE_MTS2, {
+    stockFilter: 'UNREGISTERED',
+    masterKodeSet: masterSet,
   });
-  assert.equal(searchRes.length, 1);
-  assert.equal(searchRes[0].kode, 'BB-BBK-HT');
-});
+  assert.equal(unregistered.length, 1);
+  assert.equal(unregistered[0].searchKey, 'SKU-B');
 
-test('buildReconciliationCsv quotes commas and prepends UTF-8 BOM', () => {
-  const csv = buildReconciliationCsv([sampleItems[1]]);
-  assert.ok(csv.startsWith('\uFEFF'));
-  assert.ok(csv.includes('"Bubuk Bahan 1, Beige"'));
-  assert.ok(csv.includes('Surplus Input'));
+  const sortedSku = filterMts2Items(SAMPLE_MTS2, { sortBy: 'SKU_ASC' });
+  assert.equal(sortedSku[0].searchKey, 'SKU-A');
+
+  const csv = buildMts2Csv(SAMPLE_MTS2);
+  assert.ok(csv.includes('SKU-A'));
+  assert.ok(csv.includes('Last Qty'));
 });

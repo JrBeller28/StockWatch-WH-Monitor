@@ -9,24 +9,20 @@ import {
   Table2,
 } from 'lucide-react';
 import {
-  categoryShortLabel,
   formatNumber,
   formatSignedNumber,
-  statusLabel,
+  pokStatusLabel,
 } from '../lib/formatters';
-import { ALL_BRANCHES } from '../lib/sheetConfig';
 import type {
   AiAnalyzeResponse,
   AiResultDataset,
-  BranchName,
   PokAuditStatus,
-  ReconciliationItem,
 } from '../lib/types';
 
 interface AiAnalystViewProps {
-  selectedBranch: BranchName | 'ALL';
-  onChangeBranch: (branch: BranchName | 'ALL') => void;
-  onInspectSku: (item: ReconciliationItem) => void;
+  selectedArea: string;
+  areas: string[];
+  onChangeArea: (area: string) => void;
 }
 
 interface ChatMessage {
@@ -174,10 +170,7 @@ function FormattedAiText({ text }: { text: string }) {
     const headingMatch = line.match(/^#{1,4}\s+(.*)$/);
     if (headingMatch) {
       blocks.push(
-        <h4
-          key={`h-${idx}`}
-          className="text-sm font-semibold text-slate-900 pt-1"
-        >
+        <h4 key={`h-${idx}`} className="text-sm font-semibold text-slate-900 pt-1">
           {renderInlineSegments(headingMatch[1])}
         </h4>
       );
@@ -195,20 +188,7 @@ function FormattedAiText({ text }: { text: string }) {
   return <div className="space-y-2">{blocks}</div>;
 }
 
-function pokStatusLabel(status: PokAuditStatus): string {
-  if (status === 'tanpa_dokumen') return 'Tanpa Dokumen';
-  if (status === 'selisih_parsial') return 'Selisih Parsial';
-  if (status === 'siap_terima') return 'Siap Terima';
-  return 'Clear';
-}
-
-function DatasetTableCard({
-  dataset,
-  onInspectSku,
-}: {
-  dataset: AiResultDataset;
-  onInspectSku: (item: ReconciliationItem) => void;
-}) {
+function DatasetTableCard({ dataset }: { dataset: AiResultDataset }) {
   return (
     <div className="border border-slate-200 rounded-lg bg-white overflow-hidden">
       <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
@@ -237,64 +217,46 @@ function DatasetTableCard({
         </div>
       ) : (
         <div className="overflow-x-auto max-h-[380px]">
-          {dataset.kind === 'reconciliation' && (
+          {dataset.kind === 'area_overview' && (
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
                 <tr>
-                  <th className="px-3 py-2 font-semibold">Cabang · Kategori</th>
-                  <th className="px-3 py-2 font-semibold">Locator</th>
-                  <th className="px-3 py-2 font-semibold">Tgl Input</th>
-                  <th className="px-3 py-2 font-semibold">Kode SKU</th>
-                  <th className="px-3 py-2 font-semibold">Nama Bahan</th>
-                  <th className="px-3 py-2 font-semibold text-right">Input</th>
-                  <th className="px-3 py-2 font-semibold text-right">MTS2</th>
-                  <th className="px-3 py-2 font-semibold text-right">Selisih</th>
-                  <th className="px-3 py-2 font-semibold">Status</th>
+                  <th className="px-3 py-2 font-semibold">Area</th>
+                  <th className="px-3 py-2 font-semibold text-right">Baris MTS2</th>
+                  <th className="px-3 py-2 font-semibold text-right">Saldo MTS2</th>
+                  <th className="px-3 py-2 font-semibold text-right">POK Gantung</th>
+                  <th className="px-3 py-2 font-semibold text-right">POK Tanpa Dok</th>
+                  <th className="px-3 py-2 font-semibold text-right">IM_IP</th>
+                  <th className="px-3 py-2 font-semibold text-right">Tarikan</th>
+                  <th className="px-3 py-2 font-semibold text-right">CO (Pending POD)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {(dataset.rows as unknown as ReconciliationItem[]).map((item) => (
-                  <tr
-                    key={item.id}
-                    onClick={() => onInspectSku(item)}
-                    className="hover:bg-slate-50 cursor-pointer"
-                  >
-                    <td className="px-3 py-2 whitespace-nowrap">
-                      <span className="font-medium text-slate-900">{item.branch}</span>
-                      <span className="mx-1 text-slate-300">·</span>
-                      <span className="text-slate-600">{categoryShortLabel(item.category)}</span>
+                {dataset.rows.map((r, i) => (
+                  <tr key={i} className="hover:bg-slate-50">
+                    <td className="px-3 py-2 font-semibold text-slate-900 whitespace-nowrap">
+                      {String(r.area ?? '-')}
                     </td>
-                    <td className="px-3 py-2 font-mono text-slate-700 whitespace-nowrap">
-                      {item.locator}
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">
+                      {formatNumber(Number(r.mts2SkuCount ?? 0))}
                     </td>
-                    <td className="px-3 py-2 font-mono tabular-nums whitespace-nowrap text-slate-600">
-                      {item.lastDate || 'Belum diinput'}
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">
+                      {formatNumber(Number(r.mts2TotalQty ?? 0))}
                     </td>
-                    <td className="px-3 py-2 font-mono font-medium text-slate-900 whitespace-nowrap">
-                      {item.kode}
+                    <td className="px-3 py-2 text-right font-mono tabular-nums text-amber-700">
+                      {formatNumber(Number(r.pokHangingCount ?? 0))}
                     </td>
-                    <td className="px-3 py-2 text-slate-800 max-w-[200px] truncate">
-                      {item.namaBahan}
+                    <td className="px-3 py-2 text-right font-mono tabular-nums text-red-700">
+                      {formatNumber(Number(r.pokNoDocCount ?? 0))}
                     </td>
-                    <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-900">
-                      {formatNumber(item.stokInput)}
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">
+                      {formatNumber(Number(r.imIpCount ?? 0))}
                     </td>
-                    <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-900">
-                      {formatNumber(item.stokSistem)}
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">
+                      {formatNumber(Number(r.tarikanDocsCount ?? 0))}
                     </td>
-                    <td
-                      className={`px-3 py-2 text-right font-mono tabular-nums font-semibold ${
-                        item.status === 'sesuai'
-                          ? 'text-emerald-700'
-                          : item.status === 'surplus_input'
-                            ? 'text-amber-700'
-                            : 'text-red-700'
-                      }`}
-                    >
-                      {formatSignedNumber(item.selisih)}
-                    </td>
-                    <td className="px-3 py-2 whitespace-nowrap text-slate-700">
-                      {statusLabel(item.status)}
+                    <td className="px-3 py-2 text-right font-mono tabular-nums">
+                      {formatNumber(Number(r.coRowsCount ?? 0))} ({formatNumber(Number(r.coPendingPodCount ?? 0))})
                     </td>
                   </tr>
                 ))}
@@ -302,54 +264,46 @@ function DatasetTableCard({
             </table>
           )}
 
-          {dataset.kind === 'branch_health' && (
+          {dataset.kind === 'mts2' && (
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
                 <tr>
-                  <th className="px-3 py-2 font-semibold">Cabang</th>
-                  <th className="px-3 py-2 font-semibold">Update</th>
-                  <th className="px-3 py-2 font-semibold text-right">SKU Input</th>
-                  <th className="px-3 py-2 font-semibold text-right">Selisih Acc</th>
-                  <th className="px-3 py-2 font-semibold text-right">Selisih RM</th>
-                  <th className="px-3 py-2 font-semibold text-right">Selisih MFG</th>
-                  <th className="px-3 py-2 font-semibold text-right">Tdk Diinput</th>
-                  <th className="px-3 py-2 font-semibold text-right">Stok Input</th>
-                  <th className="px-3 py-2 font-semibold text-right">MTS2 (Input)</th>
-                  <th className="px-3 py-2 font-semibold text-right">Outstanding</th>
+                  <th className="px-3 py-2 font-semibold">Area</th>
+                  <th className="px-3 py-2 font-semibold">WH Type</th>
+                  <th className="px-3 py-2 font-semibold">Locator</th>
+                  <th className="px-3 py-2 font-semibold">Search Key</th>
+                  <th className="px-3 py-2 font-semibold">Nama</th>
+                  <th className="px-3 py-2 font-semibold text-right">Start</th>
+                  <th className="px-3 py-2 font-semibold text-right">Prod+</th>
+                  <th className="px-3 py-2 font-semibold text-right">Last Qty</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {dataset.rows.map((r, i) => (
                   <tr key={i} className="hover:bg-slate-50">
-                    <td className="px-3 py-2 font-semibold text-slate-900 whitespace-nowrap">
-                      {String(r.branch ?? '-')}
+                    <td className="px-3 py-2 font-medium text-slate-900 whitespace-nowrap">
+                      {String(r.area ?? '-')}
                     </td>
-                    <td className="px-3 py-2 font-mono tabular-nums text-slate-600 whitespace-nowrap">
-                      {String(r.lastTxDate ?? '-')}
+                    <td className="px-3 py-2 font-mono text-slate-600 whitespace-nowrap">
+                      {String(r.whType ?? '-')}
                     </td>
-                    <td className="px-3 py-2 text-right font-mono tabular-nums">
-                      {formatNumber(Number(r.inputSkuCount ?? 0))}
+                    <td className="px-3 py-2 font-mono text-slate-700 whitespace-nowrap">
+                      {String(r.locator ?? '-')}
                     </td>
-                    <td className="px-3 py-2 text-right font-mono tabular-nums text-red-700">
-                      {formatNumber(Number(r.discrepancyAcc ?? 0))}
+                    <td className="px-3 py-2 font-mono text-blue-700 font-medium whitespace-nowrap">
+                      {String(r.searchKey ?? '-')}
                     </td>
-                    <td className="px-3 py-2 text-right font-mono tabular-nums text-red-700">
-                      {formatNumber(Number(r.discrepancyRm ?? 0))}
-                    </td>
-                    <td className="px-3 py-2 text-right font-mono tabular-nums text-red-700">
-                      {formatNumber(Number(r.discrepancyMfg ?? 0))}
-                    </td>
-                    <td className="px-3 py-2 text-right font-mono tabular-nums text-amber-700 font-medium">
-                      {formatNumber(Number(r.mts2OnlySkuCount ?? 0))}
+                    <td className="px-3 py-2 text-slate-800 max-w-[200px] truncate">
+                      {String(r.name ?? '-')}
                     </td>
                     <td className="px-3 py-2 text-right font-mono tabular-nums">
-                      {formatNumber(Number(r.totalInputQty ?? 0))}
+                      {formatNumber(Number(r.startQty ?? 0))}
                     </td>
-                    <td className="px-3 py-2 text-right font-mono tabular-nums">
-                      {formatNumber(Number(r.totalSystemForInputQty ?? 0))}
+                    <td className="px-3 py-2 text-right font-mono tabular-nums text-emerald-700">
+                      {formatNumber(Number(r.prodPlus ?? 0))}
                     </td>
-                    <td className="px-3 py-2 text-right font-mono tabular-nums">
-                      {formatNumber(Number(r.outstandingDocsCount ?? 0))}
+                    <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold">
+                      {formatNumber(Number(r.lastQty ?? 0))}
                     </td>
                   </tr>
                 ))}
@@ -362,13 +316,13 @@ function DatasetTableCard({
               <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
                 <tr>
                   <th className="px-3 py-2 font-semibold">Cabang</th>
-                  <th className="px-3 py-2 font-semibold">Locator POK</th>
+                  <th className="px-3 py-2 font-semibold">Locator</th>
                   <th className="px-3 py-2 font-semibold">Search Key</th>
-                  <th className="px-3 py-2 font-semibold">Nama Barang</th>
+                  <th className="px-3 py-2 font-semibold">Nama</th>
                   <th className="px-3 py-2 font-semibold text-right">Last Qty</th>
-                  <th className="px-3 py-2 font-semibold text-right">Move Qty</th>
                   <th className="px-3 py-2 font-semibold text-right">Selisih</th>
                   <th className="px-3 py-2 font-semibold">No. Dokumen</th>
+                  <th className="px-3 py-2 font-semibold">Route IM_IP</th>
                   <th className="px-3 py-2 font-semibold text-right">Umur</th>
                   <th className="px-3 py-2 font-semibold">Status</th>
                 </tr>
@@ -382,7 +336,7 @@ function DatasetTableCard({
                     <td className="px-3 py-2 font-mono text-slate-700 whitespace-nowrap">
                       {String(r.locator ?? '-')}
                     </td>
-                    <td className="px-3 py-2 font-mono text-slate-900 whitespace-nowrap">
+                    <td className="px-3 py-2 font-mono text-blue-700 whitespace-nowrap">
                       {String(r.searchKey ?? '-')}
                     </td>
                     <td className="px-3 py-2 text-slate-800 max-w-[180px] truncate">
@@ -391,14 +345,14 @@ function DatasetTableCard({
                     <td className="px-3 py-2 text-right font-mono tabular-nums">
                       {formatNumber(Number(r.lastQty ?? 0))}
                     </td>
-                    <td className="px-3 py-2 text-right font-mono tabular-nums">
-                      {formatNumber(Number(r.moveQty ?? 0))}
-                    </td>
                     <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-red-700">
                       {formatSignedNumber(Number(r.selisih ?? 0))}
                     </td>
                     <td className="px-3 py-2 font-mono text-slate-700 whitespace-nowrap">
                       {String(r.docNo || '-')}
+                    </td>
+                    <td className="px-3 py-2 font-mono text-blue-700 whitespace-nowrap">
+                      {String(r.linkedImIpRouteNo || '-')}
                     </td>
                     <td className="px-3 py-2 text-right font-mono tabular-nums whitespace-nowrap">
                       {r.agingDays !== null && r.agingDays !== undefined
@@ -414,10 +368,54 @@ function DatasetTableCard({
             </table>
           )}
 
+          {dataset.kind === 'inventory_move' && (
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
+                <tr>
+                  <th className="px-3 py-2 font-semibold">Jenis</th>
+                  <th className="px-3 py-2 font-semibold">Doc No</th>
+                  <th className="px-3 py-2 font-semibold">Dari → Tujuan</th>
+                  <th className="px-3 py-2 font-semibold">Kode SKU</th>
+                  <th className="px-3 py-2 font-semibold">Produk</th>
+                  <th className="px-3 py-2 font-semibold text-right">Qty</th>
+                  <th className="px-3 py-2 font-semibold">Route / Driver</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {dataset.rows.map((r, i) => (
+                  <tr key={i} className="hover:bg-slate-50">
+                    <td className="px-3 py-2 font-mono whitespace-nowrap">
+                      {r.kind === 'pengepokan' ? 'IM_IP' : 'IM'}
+                    </td>
+                    <td className="px-3 py-2 font-mono font-medium text-slate-900 whitespace-nowrap">
+                      {String(r.docNo ?? '-')}
+                    </td>
+                    <td className="px-3 py-2 whitespace-nowrap">
+                      {String(r.branchFrom ?? '-')} → {String(r.branchTo ?? '-')}
+                    </td>
+                    <td className="px-3 py-2 font-mono text-blue-700 whitespace-nowrap">
+                      {String(r.productValue ?? '-')}
+                    </td>
+                    <td className="px-3 py-2 text-slate-800 max-w-[180px] truncate">
+                      {String(r.productName ?? '-')}
+                    </td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold">
+                      {formatNumber(Number(r.movementQty ?? 0))}
+                    </td>
+                    <td className="px-3 py-2 text-slate-700 whitespace-nowrap">
+                      {String(r.routeNo ?? '-')} · {String(r.routeDriver ?? '-')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+
           {dataset.kind === 'outstanding' && (
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
                 <tr>
+                  <th className="px-3 py-2 font-semibold">Sumber</th>
                   <th className="px-3 py-2 font-semibold">Area</th>
                   <th className="px-3 py-2 font-semibold">Menu</th>
                   <th className="px-3 py-2 font-semibold">Status</th>
@@ -429,6 +427,9 @@ function DatasetTableCard({
               <tbody className="divide-y divide-slate-100">
                 {dataset.rows.map((r, i) => (
                   <tr key={i} className="hover:bg-slate-50">
+                    <td className="px-3 py-2 font-mono uppercase text-slate-600 whitespace-nowrap">
+                      {String(r.source ?? '-')}
+                    </td>
                     <td className="px-3 py-2 font-medium text-slate-900 whitespace-nowrap">
                       {String(r.area ?? '-')}
                     </td>
@@ -453,51 +454,78 @@ function DatasetTableCard({
             </table>
           )}
 
-          {dataset.kind === 'transactions' && (
+          {dataset.kind === 'co' && (
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
                 <tr>
-                  <th className="px-3 py-2 font-semibold">Tanggal</th>
-                  <th className="px-3 py-2 font-semibold">Cabang · Kategori</th>
-                  <th className="px-3 py-2 font-semibold">Tipe</th>
-                  <th className="px-3 py-2 font-semibold">Locator</th>
-                  <th className="px-3 py-2 font-semibold">Kode</th>
-                  <th className="px-3 py-2 font-semibold">Nama Bahan</th>
-                  <th className="px-3 py-2 font-semibold text-right">Qty</th>
-                  <th className="px-3 py-2 font-semibold">No. Dokumen</th>
+                  <th className="px-3 py-2 font-semibold">Area</th>
+                  <th className="px-3 py-2 font-semibold">Sales Order</th>
+                  <th className="px-3 py-2 font-semibold">Surat Jalan</th>
+                  <th className="px-3 py-2 font-semibold">Business Partner</th>
+                  <th className="px-3 py-2 font-semibold">Nama</th>
+                  <th className="px-3 py-2 font-semibold text-right">Vol</th>
+                  <th className="px-3 py-2 font-semibold">POD / E-POD</th>
+                  <th className="px-3 py-2 font-semibold">Faktur</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {dataset.rows.map((r, i) => (
                   <tr key={i} className="hover:bg-slate-50">
-                    <td className="px-3 py-2 font-mono tabular-nums text-slate-600 whitespace-nowrap">
-                      {String(r.date ?? '-')}
+                    <td className="px-3 py-2 font-medium text-slate-900 whitespace-nowrap">
+                      {String(r.areaNormalized ?? '-')}
                     </td>
-                    <td className="px-3 py-2 whitespace-nowrap">
-                      <span className="font-medium text-slate-900">{String(r.branch ?? '-')}</span>
-                      <span className="mx-1 text-slate-300">·</span>
-                      <span className="text-slate-600">
-                        {categoryShortLabel((r.category as ReconciliationItem['category']) ?? 'accessories')}
-                      </span>
+                    <td className="px-3 py-2 font-mono whitespace-nowrap">
+                      {String(r.salesOrder ?? '-')}
                     </td>
-                    <td className="px-3 py-2 font-mono font-semibold text-slate-800 whitespace-nowrap">
-                      {String(r.ioType ?? '-')}
+                    <td className="px-3 py-2 font-mono text-blue-700 whitespace-nowrap">
+                      {String(r.suratJalan ?? '-')}
                     </td>
-                    <td className="px-3 py-2 font-mono text-slate-700 whitespace-nowrap">
-                      {String(r.locator ?? '-')}
+                    <td className="px-3 py-2 max-w-[160px] truncate">
+                      {String(r.businessPartner ?? '-')}
                     </td>
-                    <td className="px-3 py-2 font-mono text-slate-900 whitespace-nowrap">
-                      {String(r.kode ?? '-')}
-                    </td>
-                    <td className="px-3 py-2 text-slate-800 max-w-[180px] truncate">
-                      {String(r.namaBahan ?? '-')}
+                    <td className="px-3 py-2 max-w-[160px] truncate">
+                      {String(r.nama ?? '-')}
                     </td>
                     <td className="px-3 py-2 text-right font-mono tabular-nums">
-                      {formatNumber(Number(r.qty ?? 0))}
+                      {formatNumber(Number(r.totalVolume ?? 0))}
                     </td>
-                    <td className="px-3 py-2 font-mono text-slate-600 whitespace-nowrap">
-                      {String(r.docNo || '-')}
+                    <td className="px-3 py-2 font-mono whitespace-nowrap">
+                      {String(r.pod ?? '-')} / {String(r.ePod ?? '-')}
                     </td>
+                    <td className="px-3 py-2 font-mono whitespace-nowrap">
+                      {String(r.faktur ?? '-')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+
+          {(dataset.kind === 'pok_ledger' ||
+            dataset.kind === 'mmr' ||
+            dataset.kind === 'master_produk') && (
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
+                <tr>
+                  {Object.keys(dataset.rows[0])
+                    .slice(0, 8)
+                    .map((col) => (
+                      <th key={col} className="px-3 py-2 font-semibold whitespace-nowrap">
+                        {col}
+                      </th>
+                    ))}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {dataset.rows.map((r, i) => (
+                  <tr key={i} className="hover:bg-slate-50">
+                    {Object.keys(dataset.rows[0])
+                      .slice(0, 8)
+                      .map((col) => (
+                        <td key={col} className="px-3 py-2 whitespace-nowrap text-slate-700">
+                          {String(r[col] ?? '-')}
+                        </td>
+                      ))}
                   </tr>
                 ))}
               </tbody>
@@ -510,9 +538,9 @@ function DatasetTableCard({
 }
 
 export function AiAnalystView({
-  selectedBranch,
-  onChangeBranch,
-  onInspectSku,
+  selectedArea,
+  areas,
+  onChangeArea,
 }: AiAnalystViewProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -520,12 +548,12 @@ export function AiAnalystView({
   const [error, setError] = useState<string | null>(null);
 
   const quickPrompts = [
-    'Analisis cabang dengan selisih Accessories & Raw Material tertinggi',
-    'Tampilkan 20 SKU yang tidak ada di inputan dengan selisih terbesar',
-    'Audit stok POK tanpa dokumen MM atau berusia > 14 hari',
-    selectedBranch === 'ALL'
-      ? 'Tampilkan dokumen outstanding terbanyak dan hubungannya dengan selisih cabang'
-      : `Tampilkan dokumen outstanding dan selisih terbesar di cabang ${selectedBranch}`,
+    'Buat ringkasan perbandingan performa seluruh area dari MTS2, POK, IM_IP, dan CO',
+    'Audit stok Update MTS POK yang tanpa dokumen MM atau berumur > 14 hari beserta link Route IM_IP',
+    'Tampilkan SKU pada sheet MTS2 yang belum terdaftar di Master_Produk',
+    selectedArea === 'ALL'
+      ? 'Tampilkan Surat Jalan pada sheet CO yang belum POD lengkap beserta dokumen OUT1 terbanyak'
+      : `Analisis stok MTS2, POK menggantung, IM_IP, dan status Surat Jalan CO khusus area ${selectedArea}`,
   ];
 
   async function sendQuestion(questionText: string) {
@@ -538,8 +566,7 @@ export function AiAnalystView({
       role: 'user',
       text: trimmed,
     };
-    const nextHistory = [...messages, userMsg];
-    setMessages(nextHistory);
+    setMessages((prev) => [...prev, userMsg]);
     setInput('');
     setLoading(true);
 
@@ -549,7 +576,7 @@ export function AiAnalystView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           question: trimmed,
-          branch: selectedBranch,
+          area: selectedArea,
           history: messages.slice(-6).map((m) => ({
             role: m.role,
             text: m.text,
@@ -585,32 +612,32 @@ export function AiAnalystView({
 
   return (
     <div className="space-y-4">
-      {/* Header & Branch Filter Bar */}
+      {/* Header */}
       <section className="bg-white border border-slate-200 rounded-lg p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <Sparkles className="h-4 w-4 text-blue-700 shrink-0" aria-hidden="true" />
               <h2 className="text-base font-semibold text-slate-900">
-                Asisten Analis AI &amp; Penarikan Data
+                Asisten Analis AI Lintas Sheet Workbook
               </h2>
             </div>
             <p className="text-xs text-slate-500 mt-1 max-w-3xl leading-relaxed">
-              Tanyakan analisis stok cabang, selisih inputan vs Bot MTS2, item yang tidak ada di inputan, audit transit POK, maupun dokumen outstanding. AI menarik data langsung dari sinkronisasi Google Sheets aktif.
+              Tanyakan analisis atau minta tarik data dari seluruh sheet workbook (MTS2, Data, Update MTS POK, IM_IP, IM, Tarikan, OUT1, CO, MMR_iDempiere, Master_Produk).
             </p>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
             <select
-              aria-label="Filter Cabang Analis AI"
-              value={selectedBranch}
-              onChange={(e) => onChangeBranch(e.target.value as BranchName | 'ALL')}
+              aria-label="Filter Area Analis AI"
+              value={selectedArea}
+              onChange={(e) => onChangeArea(e.target.value)}
               className="h-9 rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600 whitespace-nowrap"
             >
-              <option value="ALL">Semua Cabang (11 Cabang)</option>
-              {ALL_BRANCHES.map((branch) => (
-                <option key={branch} value={branch}>
-                  {branch}
+              <option value="ALL">Semua Area ({areas.length})</option>
+              {areas.map((a) => (
+                <option key={a} value={a}>
+                  {a}
                 </option>
               ))}
             </select>
@@ -653,7 +680,6 @@ export function AiAnalystView({
         </div>
       </section>
 
-      {/* Error Alert */}
       {error && (
         <div
           role="alert"
@@ -667,7 +693,6 @@ export function AiAnalystView({
         </div>
       )}
 
-      {/* Conversation & Data Output Area */}
       {messages.length > 0 && (
         <section className="space-y-4">
           {messages.map((msg) =>
@@ -678,10 +703,7 @@ export function AiAnalystView({
                 </div>
               </div>
             ) : (
-              <div
-                key={msg.id}
-                className="bg-white border border-slate-200 rounded-lg p-5 space-y-4"
-              >
+              <div key={msg.id} className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
                 <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
                   <div className="flex items-center gap-2 text-xs font-semibold text-blue-800">
                     <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
@@ -699,11 +721,7 @@ export function AiAnalystView({
                 {msg.datasets && msg.datasets.length > 0 && (
                   <div className="space-y-3 pt-1">
                     {msg.datasets.map((ds) => (
-                      <DatasetTableCard
-                        key={ds.id}
-                        dataset={ds}
-                        onInspectSku={onInspectSku}
-                      />
+                      <DatasetTableCard key={ds.id} dataset={ds} />
                     ))}
                   </div>
                 )}
@@ -714,7 +732,7 @@ export function AiAnalystView({
           {loading && (
             <div className="bg-white border border-slate-200 rounded-lg p-4 flex items-center gap-2.5 text-xs text-slate-600">
               <Loader2 className="h-4 w-4 animate-spin text-blue-700" aria-hidden="true" />
-              <span>Sedang menarik data dari sheet cabang &amp; Bot MTS2 serta menyusun analisis...</span>
+              <span>Sedang menarik dan mengolah data sheet workbook...</span>
             </div>
           )}
         </section>
@@ -723,11 +741,10 @@ export function AiAnalystView({
       {messages.length === 0 && loading && (
         <div className="bg-white border border-slate-200 rounded-lg p-5 flex items-center gap-2.5 text-xs text-slate-600">
           <Loader2 className="h-4 w-4 animate-spin text-blue-700" aria-hidden="true" />
-          <span>Sedang menarik data dari sheet cabang &amp; Bot MTS2 serta menyusun analisis...</span>
+          <span>Sedang menarik dan mengolah data sheet workbook...</span>
         </div>
       )}
 
-      {/* Prompt Input Bar */}
       <form
         onSubmit={handleSubmit}
         className="bg-white border border-slate-200 rounded-lg p-3 flex items-center gap-2"
@@ -737,7 +754,7 @@ export function AiAnalystView({
           value={input}
           onChange={(e) => setInput(e.target.value)}
           disabled={loading}
-          placeholder="Tanyakan analisis atau minta tarik data (misal: Tampilkan SKU selisih minus di Jakarta kategori Raw Material)..."
+          placeholder="Tanyakan analisis lintas sheet (misal: cek IM_IP tujuan Surabaya atau CO belum POD)..."
           aria-label="Pertanyaan untuk Analis AI"
           className="flex-1 h-10 px-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 disabled:bg-slate-50"
         />

@@ -1,51 +1,44 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AlertCircle, RefreshCw } from 'lucide-react';
 import { AiAnalystView } from './components/AiAnalystView';
-import { BotMonitorView } from './components/BotMonitorView';
+import { CoMonitorView } from './components/CoMonitorView';
+import { InventoryMoveView } from './components/InventoryMoveView';
+import { MasterMmrView } from './components/MasterMmrView';
+import { Mts2DetailDrawer } from './components/Mts2DetailDrawer';
+import { Mts2View } from './components/Mts2View';
+import { OutstandingView } from './components/OutstandingView';
 import { OverviewView } from './components/OverviewView';
 import { PokMonitorView } from './components/PokMonitorView';
-import { ReconciliationView } from './components/ReconciliationView';
 import { Sidebar, type NavTab } from './components/Sidebar';
-import { SkuDetailDrawer } from './components/SkuDetailDrawer';
 import { TopBar } from './components/TopBar';
-import type { ReconciliationSourceFilter } from './lib/formatters';
-import type {
-  BranchName,
-  DashboardSummaryResponse,
-  ReconciliationItem,
-} from './lib/types';
+import type { DashboardSummaryResponse, Mts2Item } from './lib/types';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
-  const [reconciliationSourcePreset, setReconciliationSourcePreset] =
-    useState<ReconciliationSourceFilter>('INPUT_ONLY');
-  const [selectedBranch, setSelectedBranch] = useState<BranchName | 'ALL'>('ALL');
+  const [selectedArea, setSelectedArea] = useState<string>('ALL');
   const [data, setData] = useState<DashboardSummaryResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [inspectedSku, setInspectedSku] = useState<ReconciliationItem | null>(null);
-
-  const handleNavigateTab = useCallback(
-    (tab: NavTab, sourcePreset?: ReconciliationSourceFilter) => {
-      setReconciliationSourcePreset(sourcePreset ?? 'INPUT_ONLY');
-      setActiveTab(tab);
-    },
-    []
-  );
+  const [inspectedMts2, setInspectedMts2] = useState<Mts2Item | null>(null);
 
   const loadDashboard = useCallback(
-    async (branch: BranchName | 'ALL', forceRefresh = false) => {
+    async (area: string, forceRefresh = false) => {
       if (forceRefresh) setRefreshing(true);
       else if (!data) setLoading(true);
 
       setError(null);
       try {
         const params = new URLSearchParams();
-        if (branch !== 'ALL') params.set('branch', branch);
-        if (forceRefresh) params.set('refresh', '1');
-        const res = await fetch(`/api/dashboard?${params.toString()}`);
+        if (area !== 'ALL') params.set('area', area);
+        if (forceRefresh) {
+          params.set('refresh', '1');
+          params.set('_t', String(Date.now()));
+        }
+        const res = await fetch(`/api/dashboard?${params.toString()}`, {
+          cache: 'no-store',
+        });
         if (!res.ok) {
           const errJson = await res.json().catch(() => ({}));
           throw new Error(errJson.error || `HTTP ${res.status}`);
@@ -53,7 +46,7 @@ export default function App() {
         const json: DashboardSummaryResponse = await res.json();
         setData(json);
       } catch (err) {
-        setError((err as Error).message || 'Gagal mengambil data dari Google Sheets');
+        setError((err as Error).message || 'Gagal mengambil data dari workbook Google Sheets');
       } finally {
         setLoading(false);
         setRefreshing(false);
@@ -63,15 +56,15 @@ export default function App() {
   );
 
   useEffect(() => {
-    loadDashboard(selectedBranch, false);
+    loadDashboard(selectedArea, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedBranch]);
+  }, [selectedArea]);
 
   return (
     <div className="min-h-screen flex bg-slate-50 text-slate-900">
       <Sidebar
         activeTab={activeTab}
-        onSelectTab={(tab) => handleNavigateTab(tab, 'INPUT_ONLY')}
+        onSelectTab={setActiveTab}
         botInfo={data?.botInfo}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
@@ -80,9 +73,10 @@ export default function App() {
       <div className="flex-1 flex flex-col min-w-0">
         <TopBar
           activeTab={activeTab}
-          selectedBranch={selectedBranch}
-          onChangeBranch={setSelectedBranch}
-          onRefresh={() => loadDashboard(selectedBranch, true)}
+          areas={data?.areas ?? []}
+          selectedArea={selectedArea}
+          onChangeArea={setSelectedArea}
+          onRefresh={() => loadDashboard(selectedArea, true)}
           isRefreshing={refreshing}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
         />
@@ -99,7 +93,7 @@ export default function App() {
               </div>
               <button
                 type="button"
-                onClick={() => loadDashboard(selectedBranch, true)}
+                onClick={() => loadDashboard(selectedArea, true)}
                 className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md bg-red-700 text-white text-xs font-medium hover:bg-red-800"
               >
                 <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -117,7 +111,7 @@ export default function App() {
           )}
 
           {loading && !data ? (
-            <div className="space-y-6" aria-busy="true" aria-label="Memuat data Google Sheets">
+            <div className="space-y-6" aria-busy="true" aria-label="Memuat data workbook Google Sheets">
               <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
                 {Array.from({ length: 4 }).map((_, i) => (
                   <div
@@ -134,77 +128,84 @@ export default function App() {
               {activeTab === 'overview' && (
                 <OverviewView
                   data={data}
-                  selectedBranch={selectedBranch}
-                  onSelectBranch={setSelectedBranch}
-                  onNavigateTab={handleNavigateTab}
-                  onInspectSku={setInspectedSku}
+                  selectedArea={selectedArea}
+                  onSelectArea={setSelectedArea}
+                  onNavigateTab={setActiveTab}
                 />
               )}
 
-              {activeTab === 'reconciliation' && (
-                <ReconciliationView
-                  data={data}
-                  selectedBranch={selectedBranch}
-                  onChangeBranch={setSelectedBranch}
-                  initialSourceFilter={reconciliationSourcePreset}
-                  onInspectSku={setInspectedSku}
-                />
-              )}
-
-              {activeTab === 'accessories' && (
-                <ReconciliationView
-                  data={data}
-                  selectedBranch={selectedBranch}
-                  onChangeBranch={setSelectedBranch}
-                  lockedCategory="accessories"
-                  initialSourceFilter={reconciliationSourcePreset}
-                  onInspectSku={setInspectedSku}
-                />
-              )}
-
-              {activeTab === 'raw_material' && (
-                <ReconciliationView
-                  data={data}
-                  selectedBranch={selectedBranch}
-                  onChangeBranch={setSelectedBranch}
-                  lockedCategory="raw_material"
-                  initialSourceFilter={reconciliationSourcePreset}
-                  onInspectSku={setInspectedSku}
-                />
-              )}
-
-              {activeTab === 'manufacturing' && (
-                <ReconciliationView
-                  data={data}
-                  selectedBranch={selectedBranch}
-                  onChangeBranch={setSelectedBranch}
-                  lockedCategory="manufacturing"
-                  initialSourceFilter={reconciliationSourcePreset}
-                  onInspectSku={setInspectedSku}
-                />
-              )}
-
-              {activeTab === 'bot' && (
-                <BotMonitorView
-                  data={data}
-                  selectedBranch={selectedBranch}
-                  onChangeBranch={setSelectedBranch}
+              {activeTab === 'mts2' && (
+                <Mts2View
+                  selectedArea={selectedArea}
+                  areas={data.areas}
+                  whTypes={data.mts2Summary.whTypes}
+                  onChangeArea={setSelectedArea}
+                  generatedAt={data.generatedAt}
+                  onInspectMts2={setInspectedMts2}
                 />
               )}
 
               {activeTab === 'pok' && (
                 <PokMonitorView
-                  selectedBranch={selectedBranch}
-                  onChangeBranch={setSelectedBranch}
+                  selectedArea={selectedArea}
+                  areas={data.areas}
+                  onChangeArea={setSelectedArea}
                   initialSummary={data.pokSummary}
+                  pokLedgerCount={data.pokLedgerCount}
+                  generatedAt={data.generatedAt}
+                />
+              )}
+
+              {activeTab === 'im' && (
+                <InventoryMoveView
+                  selectedArea={selectedArea}
+                  areas={data.areas}
+                  onChangeArea={setSelectedArea}
+                  imIpSummary={data.imIpSummary}
+                  imSummary={data.imSummary}
+                  generatedAt={data.generatedAt}
+                />
+              )}
+
+              {activeTab === 'outstanding' && (
+                <OutstandingView
+                  selectedArea={selectedArea}
+                  areas={data.areas}
+                  onChangeArea={setSelectedArea}
+                  tarikanSummary={data.tarikanSummary}
+                  out1Summary={data.out1Summary}
+                  generatedAt={data.generatedAt}
+                />
+              )}
+
+              {activeTab === 'co' && (
+                <CoMonitorView
+                  selectedArea={selectedArea}
+                  areas={data.areas}
+                  onChangeArea={setSelectedArea}
+                  initialSummary={data.coSummary}
+                  coDateRange={data.botInfo.coDateRange}
+                  generatedAt={data.generatedAt}
+                />
+              )}
+
+              {activeTab === 'master' && (
+                <MasterMmrView
+                  selectedArea={selectedArea}
+                  areas={data.areas}
+                  onChangeArea={setSelectedArea}
+                  mmrParamRange={data.botInfo.mmrParamRange}
+                  mmrSummary={data.mmrSummary}
+                  masterProdukSummary={data.masterProdukSummary}
+                  generatedAt={data.generatedAt}
                 />
               )}
 
               {activeTab === 'ai' && (
                 <AiAnalystView
-                  selectedBranch={selectedBranch}
-                  onChangeBranch={setSelectedBranch}
-                  onInspectSku={setInspectedSku}
+                  selectedArea={selectedArea}
+                  areas={data.areas}
+                  onChangeArea={setSelectedArea}
                 />
               )}
             </>
@@ -212,9 +213,9 @@ export default function App() {
         </main>
       </div>
 
-      <SkuDetailDrawer
-        item={inspectedSku}
-        onClose={() => setInspectedSku(null)}
+      <Mts2DetailDrawer
+        item={inspectedMts2}
+        onClose={() => setInspectedMts2(null)}
       />
     </div>
   );

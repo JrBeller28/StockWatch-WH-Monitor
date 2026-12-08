@@ -5,293 +5,331 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { AI_TOOL_DECLARATIONS, executeAiToolCall } from './src/lib/aiTools';
+import { filterMts2Items, type Mts2SortOption, type Mts2StockFilter } from './src/lib/formatters';
 import {
-  ALL_BRANCHES,
   BOT_SHEET_CONFIG,
-  BRANCH_CONFIGS,
-  CATEGORY_TAB_MAP,
+  WORKBOOK_TABS,
+  areaMatchesFilter,
 } from './src/lib/sheetConfig';
 import {
+  analyzeCoData,
   analyzePokData,
+  buildAreaOverview,
+  buildOutstandingSummary,
   buildOverviewInsights,
-  buildReconciliation,
   extractPubHtmlTabs,
+  linkPokWithImIp,
+  matchesAreaQuery,
   parseBotInfoCsv,
-  parseBranchInputCsv,
+  parseCoCsv,
+  parseInventoryMoveCsv,
+  parseMasterProdukCsv,
+  parseMmrCsv,
   parseMts2Csv,
+  parseOutstandingCsv,
   parsePokCsv,
-  parseTarikanCsv,
+  parsePokDataLedgerCsv,
   round2,
-  type BranchCategoryInputResult,
+  summarizeInventoryMove,
 } from './src/lib/sheetParser';
 import type {
   AiAnalyzeResponse,
   AiResultDataset,
+  AreaOverviewRow,
   BotInfo,
-  BranchHealth,
-  BranchName,
-  BranchTransaction,
-  CategoryType,
+  CoItem,
   DashboardSummaryResponse,
+  InventoryMoveItem,
+  MasterProdukItem,
+  MmrItem,
   Mts2Item,
   OutstandingDoc,
   PokItem,
-  ReconciliationItem,
+  PokLedgerItem,
+  SheetTabStatus,
 } from './src/lib/types';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
-const FETCH_TIMEOUT_MS = 25000;
+const FETCH_TIMEOUT_MS = 30000;
 
 interface SyncedStore {
   generatedAt: string;
   timestampMs: number;
   botInfo: BotInfo;
-  branchHealth: BranchHealth[];
-  reconciliation: ReconciliationItem[];
-  mts2Items: Mts2Item[];
+  sheetStatuses: SheetTabStatus[];
+  areas: string[];
   mts2Areas: string[];
   mts2WhTypes: string[];
   mts2TotalLastQty: number;
-  outstandingDocs: OutstandingDoc[];
+  mts2Items: Mts2Item[];
+  pokLedgerItems: PokLedgerItem[];
   pokItems: PokItem[];
-  transactions: BranchTransaction[];
+  imIpItems: InventoryMoveItem[];
+  imItems: InventoryMoveItem[];
+  tarikanDocs: OutstandingDoc[];
+  out1Docs: OutstandingDoc[];
+  coItems: CoItem[];
+  mmrItems: MmrItem[];
+  masterProdukItems: MasterProdukItem[];
+  masterKodeSet: Set<string>;
+  mts2SearchKeySet: Set<string>;
+  mts2UnregisteredCount: number;
+  areaOverview: AreaOverviewRow[];
   errors: string[];
 }
 
 let cachedStore: SyncedStore | null = null;
 let inflightSync: Promise<SyncedStore> | null = null;
 
-async function fetchText(url: string, timeoutMs = FETCH_TIMEOUT_MS): Promise<string> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'StockWatch-ERP-Monitor/1.0',
-      },
-    });
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status} untuk ${url}`);
+async function fetchText(
+  url: string,
+  timeoutMs = FETCH_TIMEOUT_MS,
+  bustCache = false
+): Promise<string> {
+  const targetUrl = bustCache
+    ? `${url}${url.includes('?') ? '&' : '?'}_cb=${Date.now()}`
+    : url;
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(targetUrl, {
+        signal: controller.signal,
+        cache: 'no-store',
+        headers: {
+          'User-Agent': 'StockWatch-ERP-Monitor/2.0',
+          'Cache-Control': 'no-cache, no-store, must-revalidate',
+          Pragma: 'no-cache',
+        },
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} untuk ${url}`);
+      }
+      return await res.text();
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    } finally {
+      clearTimeout(timer);
     }
-    return await res.text();
-  } finally {
-    clearTimeout(timer);
   }
+  throw lastErr;
 }
 
-async function runWithConcurrency<T, R>(
-  items: T[],
-  limit: number,
-  worker: (item: T) => Promise<R>
-): Promise<R[]> {
-  const results: R[] = new Array(items.length);
-  let idx = 0;
-
-  async function next(): Promise<void> {
-    while (idx < items.length) {
-      const current = idx++;
-      results[current] = await worker(items[current]);
-    }
-  }
-
-  const workers = Array.from({ length: Math.min(limit, items.length) }, () => next());
-  await Promise.all(workers);
-  return results;
-}
-
-async function syncAllSheets(): Promise<SyncedStore> {
+async function syncAllSheets(bustCache = false): Promise<SyncedStore> {
   const errors: string[] = [];
 
-  // 1. Discover Bot tabs + fetch Bot Info, MTS2, Tarikan in parallel
+  // 1. Discover all tabs dynamically from the single target workbook pubhtml
   let botTabs: Record<string, string> = { ...BOT_SHEET_CONFIG.fallbackGids };
   try {
-    const botHtml = await fetchText(`${BOT_SHEET_CONFIG.baseUrl}/pubhtml`);
+    const botHtml = await fetchText(BOT_SHEET_CONFIG.pubHtmlUrl, FETCH_TIMEOUT_MS, bustCache);
     const discovered = extractPubHtmlTabs(botHtml);
     if (Object.keys(discovered).length > 0) {
       botTabs = { ...botTabs, ...discovered };
     }
   } catch (err) {
-    errors.push(`Bot pubhtml fallback digunakan: ${(err as Error).message}`);
+    errors.push(`Fallback GID digunakan: ${(err as Error).message}`);
   }
 
-  const mts2Gid = botTabs['MTS2'] || BOT_SHEET_CONFIG.fallbackGids.MTS2;
-  const tarikanGid = botTabs['Tarikan'] || BOT_SHEET_CONFIG.fallbackGids.Tarikan;
-  const pokGid = botTabs['Update MTS POK'] || BOT_SHEET_CONFIG.fallbackGids['Update MTS POK'];
+  const getTabUrl = (tabName: string) => {
+    const gid = botTabs[tabName] || BOT_SHEET_CONFIG.fallbackGids[tabName];
+    return `${BOT_SHEET_CONFIG.baseUrl}/pub?gid=${gid}&single=true&output=csv`;
+  };
 
-  const [infoRes, mts2Res, tarikanRes, pokRes] = await Promise.allSettled([
-    fetchText(`${BOT_SHEET_CONFIG.baseUrl}/pub?output=csv`),
-    fetchText(`${BOT_SHEET_CONFIG.baseUrl}/pub?gid=${mts2Gid}&single=true&output=csv`),
-    fetchText(`${BOT_SHEET_CONFIG.baseUrl}/pub?gid=${tarikanGid}&single=true&output=csv`),
-    fetchText(`${BOT_SHEET_CONFIG.baseUrl}/pub?gid=${pokGid}&single=true&output=csv`),
-  ]);
+  // 2. Fetch all 11 workbook sheets in parallel
+  const tabFetches = await Promise.allSettled(
+    WORKBOOK_TABS.map(async (tab) => {
+      const csv = await fetchText(getTabUrl(tab.name), FETCH_TIMEOUT_MS, bustCache);
+      return { tab, gid: botTabs[tab.name] || tab.fallbackGid, csv };
+    })
+  );
 
-  const infoParsed =
-    infoRes.status === 'fulfilled'
-      ? parseBotInfoCsv(infoRes.value)
-      : { lastUpdatedOut1: '-', totalRowsOut1: 0, sourceOut1: '-' };
-  if (infoRes.status === 'rejected') {
-    errors.push(`Gagal tarik Bot Info: ${infoRes.reason?.message || String(infoRes.reason)}`);
-  }
+  const csvByTab = new Map<string, string>();
+  const statusMap = new Map<string, SheetTabStatus>();
 
-  const mts2Parsed =
-    mts2Res.status === 'fulfilled'
-      ? parseMts2Csv(mts2Res.value)
-      : { period: '-', pulledAt: '-', items: [], nameToCode: new Map<string, string>() };
-  if (mts2Res.status === 'rejected') {
-    errors.push(`Gagal tarik Bot MTS2: ${mts2Res.reason?.message || String(mts2Res.reason)}`);
-  }
-
-  const tarikanParsed =
-    tarikanRes.status === 'fulfilled'
-      ? parseTarikanCsv(tarikanRes.value)
-      : { pulledAt: '-', docs: [] };
-  if (tarikanRes.status === 'rejected') {
-    errors.push(`Gagal tarik Bot Tarikan: ${tarikanRes.reason?.message || String(tarikanRes.reason)}`);
-  }
-
-  const pokItems =
-    pokRes.status === 'fulfilled'
-      ? parsePokCsv(pokRes.value)
-      : [];
-  if (pokRes.status === 'rejected') {
-    errors.push(`Gagal tarik Update MTS POK: ${pokRes.reason?.message || String(pokRes.reason)}`);
-  }
-
-  // 2. Discover tabs for all 11 branches (parallel, capped concurrency)
-  const branchTabsList = await runWithConcurrency(BRANCH_CONFIGS, 6, async (cfg) => {
-    let tabs: Record<string, string> = { ...cfg.fallbackGids };
-    try {
-      const html = await fetchText(`${cfg.baseUrl}/pubhtml`, 15000);
-      const discovered = extractPubHtmlTabs(html);
-      if (Object.keys(discovered).length > 0) {
-        tabs = { ...tabs, ...discovered };
-      }
-    } catch {
-      // Fall back quietly to verified GIDs
-    }
-    return { cfg, tabs };
-  });
-
-  // 3. Build fetch tasks for INPUT, INPUT RM, INPUT MFG across all branches
-  interface BranchFetchTask {
-    branch: BranchName;
-    baseUrl: string;
-    category: CategoryType;
-    gid?: string;
-  }
-
-  const tasks: BranchFetchTask[] = [];
-  const categories: CategoryType[] = ['accessories', 'raw_material', 'manufacturing'];
-
-  for (const { cfg, tabs } of branchTabsList) {
-    for (const category of categories) {
-      const tabName = CATEGORY_TAB_MAP[category];
-      const gid = tabs[tabName];
-      tasks.push({
-        branch: cfg.branch,
-        baseUrl: cfg.baseUrl,
-        category,
+  WORKBOOK_TABS.forEach((tab, idx) => {
+    const res = tabFetches[idx];
+    const gid = botTabs[tab.name] || tab.fallbackGid;
+    if (res.status === 'fulfilled') {
+      csvByTab.set(tab.name, res.value.csv);
+      statusMap.set(tab.name, {
+        tabName: tab.name,
         gid,
+        category: tab.category,
+        rowCount: 0,
+        lastUpdated: '-',
+        available: true,
+      });
+    } else {
+      const msg = `Gagal tarik sheet ${tab.name}: ${res.reason?.message || String(res.reason)}`;
+      errors.push(msg);
+      statusMap.set(tab.name, {
+        tabName: tab.name,
+        gid,
+        category: tab.category,
+        rowCount: 0,
+        lastUpdated: '-',
+        available: false,
+        error: msg,
       });
     }
-  }
+  });
 
-  const branchResults: BranchCategoryInputResult[] = await runWithConcurrency(
-    tasks,
-    8,
-    async (task): Promise<BranchCategoryInputResult> => {
-      if (!task.gid) {
-        return {
-          branch: task.branch,
-          category: task.category,
-          aggregated: [],
-          transactions: [],
-          trackedLocators: new Set<string>(),
-          available: false,
-        };
-      }
+  // 3. Parse every tab
+  const infoParsed = csvByTab.has('Info')
+    ? parseBotInfoCsv(csvByTab.get('Info')!)
+    : { lastUpdated: '-', totalRows: 0, totalCols: 0, sourceLabel: '-' };
 
-      try {
-        const csvUrl = `${task.baseUrl}/pub?gid=${task.gid}&single=true&output=csv`;
-        const csvText = await fetchText(csvUrl);
-        const parsed = parseBranchInputCsv(
-          csvText,
-          task.branch,
-          task.category,
-          mts2Parsed.nameToCode
-        );
-        return {
-          branch: task.branch,
-          category: task.category,
-          aggregated: parsed.aggregated,
-          transactions: parsed.transactions,
-          trackedLocators: parsed.trackedLocators,
-          available: true,
-        };
-      } catch (err) {
-        const msg = `${task.branch} (${CATEGORY_TAB_MAP[task.category]}): ${(err as Error).message}`;
-        errors.push(msg);
-        return {
-          branch: task.branch,
-          category: task.category,
-          aggregated: [],
-          transactions: [],
-          trackedLocators: new Set<string>(),
-          available: false,
-          error: msg,
-        };
-      }
+  const mts2Parsed = csvByTab.has('MTS2')
+    ? parseMts2Csv(csvByTab.get('MTS2')!)
+    : { period: '-', pulledAt: '-', items: [] };
+
+  const dataLedgerParsed = csvByTab.has('Data')
+    ? parsePokDataLedgerCsv(csvByTab.get('Data')!)
+    : { ledgerDate: '-', pulledAt: '-', items: [] };
+
+  const rawPokItems = csvByTab.has('Update MTS POK')
+    ? parsePokCsv(csvByTab.get('Update MTS POK')!)
+    : [];
+
+  const imIpParsed = csvByTab.has('IM_IP')
+    ? parseInventoryMoveCsv(csvByTab.get('IM_IP')!, 'pengepokan')
+    : { pulledAt: '-', items: [] };
+
+  const imParsed = csvByTab.has('IM')
+    ? parseInventoryMoveCsv(csvByTab.get('IM')!, 'reguler')
+    : { pulledAt: '-', items: [] };
+
+  const tarikanParsed = csvByTab.has('Tarikan')
+    ? parseOutstandingCsv(csvByTab.get('Tarikan')!, 'tarikan')
+    : { pulledAt: '-', docs: [] };
+
+  const out1Parsed = csvByTab.has('OUT1')
+    ? parseOutstandingCsv(csvByTab.get('OUT1')!, 'out1')
+    : { pulledAt: '-', docs: [] };
+
+  const coParsed = csvByTab.has('CO')
+    ? parseCoCsv(csvByTab.get('CO')!)
+    : { dateRange: '-', items: [] };
+
+  const mmrParsed = csvByTab.has('MMR_iDempiere')
+    ? parseMmrCsv(csvByTab.get('MMR_iDempiere')!)
+    : { paramRange: '-', items: [] };
+
+  // Cross-reference sets
+  const mts2SearchKeySet = new Set(
+    mts2Parsed.items.map((i) => i.searchKey.trim().toUpperCase()).filter(Boolean)
+  );
+
+  const masterProdukItems = csvByTab.has('Master_Produk')
+    ? parseMasterProdukCsv(csvByTab.get('Master_Produk')!, mts2SearchKeySet)
+    : [];
+
+  const masterKodeSet = new Set(
+    masterProdukItems.map((m) => m.kodeProduk.trim().toUpperCase()).filter(Boolean)
+  );
+
+  const mts2UnregisteredCount = Array.from(mts2SearchKeySet).filter(
+    (k) => !masterKodeSet.has(k)
+  ).length;
+
+  const pokItems = linkPokWithImIp(rawPokItems, imIpParsed.items);
+
+  // Update SheetTabStatus row counts & timestamps
+  const updateStatus = (tabName: string, rowCount: number, lastUpdated: string) => {
+    const st = statusMap.get(tabName);
+    if (st && st.available) {
+      st.rowCount = rowCount;
+      st.lastUpdated = lastUpdated || '-';
     }
-  );
+  };
+  updateStatus('Info', infoParsed.totalRows || 4, infoParsed.lastUpdated);
+  updateStatus('MTS2', mts2Parsed.items.length, mts2Parsed.pulledAt || mts2Parsed.period);
+  updateStatus('Data', dataLedgerParsed.items.length, dataLedgerParsed.pulledAt || dataLedgerParsed.ledgerDate);
+  updateStatus('Update MTS POK', pokItems.length, mts2Parsed.pulledAt || '-');
+  updateStatus('IM_IP', imIpParsed.items.length, imIpParsed.pulledAt || infoParsed.lastUpdated);
+  updateStatus('IM', imParsed.items.length, imParsed.pulledAt || '-');
+  updateStatus('Tarikan', tarikanParsed.docs.length, tarikanParsed.pulledAt || '-');
+  updateStatus('OUT1', out1Parsed.docs.length, infoParsed.lastUpdated || '-');
+  updateStatus('CO', coParsed.items.length, coParsed.dateRange);
+  updateStatus('MMR_iDempiere', mmrParsed.items.length, mmrParsed.paramRange);
+  updateStatus('Master_Produk', masterProdukItems.length, 'Master SKU');
 
-  // 4. Reconcile Branch Input vs Bot MTS2
-  const { reconciliation, branchHealth } = buildReconciliation(
-    branchResults,
-    mts2Parsed.items,
-    tarikanParsed.docs
-  );
+  const mts2Areas = Array.from(new Set(mts2Parsed.items.map((i) => i.area).filter(Boolean))).sort();
+  const mts2WhTypes = Array.from(new Set(mts2Parsed.items.map((i) => i.whType).filter(Boolean))).sort();
+  const mts2TotalLastQty = round2(mts2Parsed.items.reduce((acc, i) => acc + i.lastQty, 0));
 
-  const allTransactions = branchResults.flatMap((r) => r.transactions);
+  const allAreasSet = new Set<string>(mts2Areas);
+  for (const p of pokItems) if (p.cabang && p.cabang !== 'Lainnya') allAreasSet.add(p.cabang);
+  for (const c of coParsed.items) if (c.areaNormalized && c.areaNormalized !== 'Lainnya') allAreasSet.add(c.areaNormalized);
+  for (const im of imIpParsed.items) if (im.branchTo) allAreasSet.add(im.branchTo);
+  const areas = Array.from(allAreasSet).sort();
 
-  const mts2Areas = Array.from(
-    new Set(mts2Parsed.items.map((i) => i.area).filter(Boolean))
-  ).sort();
-  const mts2WhTypes = Array.from(
-    new Set(mts2Parsed.items.map((i) => i.whType).filter(Boolean))
-  ).sort();
-  const mts2TotalLastQty = round2(
-    mts2Parsed.items.reduce((acc, item) => acc + item.lastQty, 0)
-  );
+  const areaOverview = buildAreaOverview({
+    areas,
+    mts2Items: mts2Parsed.items,
+    pokItems,
+    imIpItems: imIpParsed.items,
+    imItems: imParsed.items,
+    tarikanDocs: tarikanParsed.docs,
+    coItems: coParsed.items,
+  });
 
   const botInfo: BotInfo = {
-    lastUpdatedOut1: infoParsed.lastUpdatedOut1,
-    totalRowsOut1: infoParsed.totalRowsOut1,
-    sourceOut1: infoParsed.sourceOut1,
-    mts2PulledAt: mts2Parsed.pulledAt,
-    mts2Period: mts2Parsed.period,
+    lastUpdated: infoParsed.lastUpdated || '-',
+    totalRows: infoParsed.totalRows,
+    totalCols: infoParsed.totalCols,
+    sourceLabel: infoParsed.sourceLabel || '-',
+    mts2PulledAt: mts2Parsed.pulledAt || '-',
+    mts2Period: mts2Parsed.period || '-',
     mts2TotalRows: mts2Parsed.items.length,
-    tarikanPulledAt: tarikanParsed.pulledAt,
+    dataLedgerDate: dataLedgerParsed.ledgerDate || '-',
+    dataLedgerPulledAt: dataLedgerParsed.pulledAt || '-',
+    dataLedgerTotalRows: dataLedgerParsed.items.length,
+    tarikanPulledAt: tarikanParsed.pulledAt || '-',
     tarikanTotalRows: tarikanParsed.docs.length,
+    out1TotalRows: out1Parsed.docs.length,
     pokTotalRows: pokItems.length,
+    imIpPulledAt: imIpParsed.pulledAt || '-',
+    imIpTotalRows: imIpParsed.items.length,
+    imPulledAt: imParsed.pulledAt || '-',
+    imTotalRows: imParsed.items.length,
+    coDateRange: coParsed.dateRange || '-',
+    coTotalRows: coParsed.items.length,
+    mmrParamRange: mmrParsed.paramRange || '-',
+    mmrTotalRows: mmrParsed.items.length,
+    masterProdukTotalRows: masterProdukItems.length,
   };
 
   return {
     generatedAt: new Date().toISOString(),
     timestampMs: Date.now(),
     botInfo,
-    branchHealth,
-    reconciliation,
-    mts2Items: mts2Parsed.items,
+    sheetStatuses: WORKBOOK_TABS.map((t) => statusMap.get(t.name)!),
+    areas,
     mts2Areas,
     mts2WhTypes,
     mts2TotalLastQty,
-    outstandingDocs: tarikanParsed.docs,
+    mts2Items: mts2Parsed.items,
+    pokLedgerItems: dataLedgerParsed.items,
     pokItems,
-    transactions: allTransactions,
+    imIpItems: imIpParsed.items,
+    imItems: imParsed.items,
+    tarikanDocs: tarikanParsed.docs,
+    out1Docs: out1Parsed.docs,
+    coItems: coParsed.items,
+    mmrItems: mmrParsed.items,
+    masterProdukItems,
+    masterKodeSet,
+    mts2SearchKeySet,
+    mts2UnregisteredCount,
+    areaOverview,
     errors,
   };
 }
@@ -301,8 +339,8 @@ async function getStore(forceRefresh = false): Promise<{ store: SyncedStore; isC
     return { store: cachedStore, isCached: true };
   }
 
-  if (!inflightSync) {
-    inflightSync = syncAllSheets()
+  if (forceRefresh || !inflightSync) {
+    inflightSync = syncAllSheets(forceRefresh)
       .then((fresh) => {
         cachedStore = fresh;
         return fresh;
@@ -316,33 +354,15 @@ async function getStore(forceRefresh = false): Promise<{ store: SyncedStore; isC
   return { store, isCached: false };
 }
 
-function buildOutstandingSummary(docs: OutstandingDoc[]) {
-  const byStatusMap = new Map<string, number>();
-  const byMenuMap = new Map<string, number>();
-  const byAreaMap = new Map<string, number>();
-
-  for (const d of docs) {
-    byStatusMap.set(d.status, (byStatusMap.get(d.status) ?? 0) + 1);
-    byMenuMap.set(d.menu, (byMenuMap.get(d.menu) ?? 0) + 1);
-    byAreaMap.set(d.area, (byAreaMap.get(d.area) ?? 0) + 1);
-  }
-
-  const toSorted = <K extends string>(m: Map<string, number>, keyName: K) =>
-    Array.from(m.entries())
-      .map(([k, count]) => ({ [keyName]: k, count }) as Record<K, string> & { count: number })
-      .sort((a, b) => b.count - a.count);
-
-  return {
-    total: docs.length,
-    byStatus: toSorted(byStatusMap, 'status'),
-    byMenu: toSorted(byMenuMap, 'menu'),
-    byArea: toSorted(byAreaMap, 'area'),
-  };
-}
-
 async function startServer() {
   const app = express();
   app.use(express.json());
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    next();
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -356,60 +376,108 @@ async function startServer() {
     try {
       const force = req.query.refresh === '1';
       const { store, isCached } = await getStore(force);
-      const branchFilter = typeof req.query.branch === 'string' ? req.query.branch.trim() : '';
+      const areaFilter = typeof req.query.area === 'string' ? req.query.area.trim() : 'ALL';
 
-      const filteredReconciliation =
-        branchFilter && branchFilter !== 'ALL'
-          ? store.reconciliation.filter((r) => r.branch === branchFilter)
-          : store.reconciliation;
-
-      const filteredDocs =
-        branchFilter && branchFilter !== 'ALL'
-          ? store.outstandingDocs.filter(
-              (d) => d.area.toLowerCase() === branchFilter.toLowerCase()
+      const mts2Filtered = matchesAreaQuery(store.mts2Items, areaFilter, (i) => i.area);
+      const pokFiltered = matchesAreaQuery(store.pokItems, areaFilter, (i) => i.cabang);
+      const pokLedgerFiltered = matchesAreaQuery(store.pokLedgerItems, areaFilter, (i) => i.cabang);
+      const imIpFiltered =
+        areaFilter && areaFilter !== 'ALL'
+          ? store.imIpItems.filter(
+              (i) => areaMatchesFilter(i.branchTo, areaFilter) || areaMatchesFilter(i.branchFrom, areaFilter)
             )
-          : store.outstandingDocs;
-
-      const filteredPok =
-        branchFilter && branchFilter !== 'ALL'
-          ? store.pokItems.filter(
-              (p) => p.cabang.toLowerCase() === branchFilter.toLowerCase()
+          : store.imIpItems;
+      const imFiltered =
+        areaFilter && areaFilter !== 'ALL'
+          ? store.imItems.filter(
+              (i) => areaMatchesFilter(i.branchTo, areaFilter) || areaMatchesFilter(i.branchFrom, areaFilter)
             )
-          : store.pokItems;
+          : store.imItems;
+      const tarikanFiltered = matchesAreaQuery(store.tarikanDocs, areaFilter, (i) => i.area);
+      const coFiltered = matchesAreaQuery(store.coItems, areaFilter, (i) => i.areaNormalized);
+      const mmrFiltered = matchesAreaQuery(store.mmrItems, areaFilter, (i) => i.areaNormalized);
 
-      const pokSummary = analyzePokData(filteredPok);
-      const filteredBranchHealth =
-        branchFilter && branchFilter !== 'ALL'
-          ? store.branchHealth.filter((b) => b.branch === branchFilter)
-          : store.branchHealth;
+      const pokSummary = analyzePokData(pokFiltered);
+      const imIpSummary = summarizeInventoryMove(imIpFiltered);
+      const imSummary = summarizeInventoryMove(imFiltered);
+      const tarikanSummary = buildOutstandingSummary(tarikanFiltered);
+      const out1Summary = buildOutstandingSummary(store.out1Docs);
+      const coSummary = analyzeCoData(coFiltered);
+
+      let mts2TotalLastQty = 0;
+      let mts2ZeroCount = 0;
+      let mts2NegativeCount = 0;
+      const filteredSearchKeys = new Set<string>();
+      for (const m of mts2Filtered) {
+        mts2TotalLastQty += m.lastQty;
+        if (Math.abs(m.lastQty) < 0.01) mts2ZeroCount += 1;
+        if (m.lastQty < -0.01) mts2NegativeCount += 1;
+        if (m.searchKey) filteredSearchKeys.add(m.searchKey.toUpperCase());
+      }
+      const mts2UnregFiltered = Array.from(filteredSearchKeys).filter(
+        (k) => !store.masterKodeSet.has(k)
+      ).length;
+
+      const filteredAreaOverview =
+        areaFilter && areaFilter !== 'ALL'
+          ? store.areaOverview.filter((r) => areaMatchesFilter(r.area, areaFilter))
+          : store.areaOverview;
+
+      const masterCategories = new Set(
+        store.masterProdukItems.map((m) => m.kategori).filter(Boolean)
+      );
 
       const payload: DashboardSummaryResponse = {
         generatedAt: store.generatedAt,
         isCached,
         botInfo: store.botInfo,
-        branches: ALL_BRANCHES,
-        branchHealth: store.branchHealth,
-        reconciliation: filteredReconciliation,
-        outstandingSummary: buildOutstandingSummary(filteredDocs),
+        areas: store.areas,
+        sheetStatuses: store.sheetStatuses,
+        areaOverview: store.areaOverview,
         mts2Summary: {
-          totalRows: store.mts2Items.length,
-          totalLastQty: store.mts2TotalLastQty,
+          totalRows: mts2Filtered.length,
+          totalLastQty: round2(mts2TotalLastQty),
+          zeroCount: mts2ZeroCount,
+          negativeCount: mts2NegativeCount,
+          unregisteredInMasterCount: mts2UnregFiltered,
           areas: store.mts2Areas,
           whTypes: store.mts2WhTypes,
         },
         pokSummary,
-        overviewInsights: buildOverviewInsights(
-          filteredBranchHealth,
-          filteredReconciliation,
-          pokSummary
-        ),
+        pokLedgerCount: pokLedgerFiltered.length,
+        imIpSummary,
+        imSummary,
+        tarikanSummary,
+        out1Summary,
+        coSummary,
+        mmrSummary: {
+          totalRows: mmrFiltered.length,
+          totalQuantity: round2(mmrFiltered.reduce((acc, m) => acc + m.quantity, 0)),
+          uniquePoCount: new Set(mmrFiltered.map((m) => m.poNo).filter(Boolean)).size,
+          uniqueMmrCount: new Set(mmrFiltered.map((m) => m.mmrNo).filter(Boolean)).size,
+        },
+        masterProdukSummary: {
+          totalSkus: store.masterProdukItems.length,
+          categoriesCount: masterCategories.size,
+          inMts2Count: store.masterProdukItems.filter((m) => m.hasSystemStock).length,
+          mts2UnregisteredCount: store.mts2UnregisteredCount,
+        },
+        overviewInsights: buildOverviewInsights({
+          areaOverview: filteredAreaOverview,
+          pokSummary,
+          imIpSummary,
+          coSummary,
+          tarikanSummary,
+          mts2UnregisteredCount: mts2UnregFiltered,
+          selectedArea: areaFilter,
+        }),
         errors: store.errors,
       };
 
       res.json(payload);
     } catch (err) {
       res.status(500).json({
-        error: `Gagal menyinkronkan data Google Sheets: ${(err as Error).message}`,
+        error: `Gagal menyinkronkan workbook Google Sheets: ${(err as Error).message}`,
       });
     }
   });
@@ -420,8 +488,8 @@ async function startServer() {
       res.json({
         ok: true,
         generatedAt: store.generatedAt,
-        reconciliationCount: store.reconciliation.length,
         mts2Count: store.mts2Items.length,
+        pokCount: store.pokItems.length,
         errors: store.errors,
       });
     } catch (err) {
@@ -431,75 +499,158 @@ async function startServer() {
     }
   });
 
-  app.get('/api/transactions', async (req, res) => {
+  app.get('/api/mts2', async (req, res) => {
     try {
       const { store } = await getStore(false);
-      const branch = typeof req.query.branch === 'string' ? req.query.branch.trim() : '';
-      const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
-      const locator = typeof req.query.locator === 'string' ? req.query.locator.trim() : '';
-      const kode = typeof req.query.kode === 'string' ? req.query.kode.trim() : '';
-      const ioType = typeof req.query.ioType === 'string' ? req.query.ioType.trim().toUpperCase() : '';
-      const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
-      const limit = Math.min(Number(req.query.limit) || 200, 1000);
+      const area = typeof req.query.area === 'string' ? req.query.area.trim() : 'ALL';
+      const whType = typeof req.query.whType === 'string' ? req.query.whType.trim() : 'ALL';
+      const stockFilterRaw =
+        typeof req.query.stockFilter === 'string' ? req.query.stockFilter.trim().toUpperCase() : 'ALL';
+      const stockFilter: Mts2StockFilter =
+        stockFilterRaw === 'POSITIVE' ||
+        stockFilterRaw === 'ZERO' ||
+        stockFilterRaw === 'NEGATIVE' ||
+        stockFilterRaw === 'UNREGISTERED'
+          ? stockFilterRaw
+          : 'ALL';
+      const sortByRaw = typeof req.query.sortBy === 'string' ? req.query.sortBy.trim().toUpperCase() : 'QTY_DESC';
+      const sortBy: Mts2SortOption =
+        sortByRaw === 'QTY_ASC' || sortByRaw === 'SKU_ASC' ? sortByRaw : 'QTY_DESC';
+      const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+      const limit = Math.min(Number(req.query.limit) || 250, 2000);
 
-      let list = store.transactions;
-      if (branch && branch !== 'ALL') list = list.filter((t) => t.branch === branch);
-      if (category && category !== 'ALL') list = list.filter((t) => t.category === category);
-      if (locator) list = list.filter((t) => t.locator === locator);
-      if (kode) list = list.filter((t) => t.kode === kode);
-      if (ioType && ioType !== 'ALL') list = list.filter((t) => t.ioType === ioType);
-      if (search) {
-        list = list.filter(
-          (t) =>
-            t.kode.toLowerCase().includes(search) ||
-            t.namaBahan.toLowerCase().includes(search) ||
-            t.locator.toLowerCase().includes(search) ||
-            t.docNo.toLowerCase().includes(search)
-        );
-      }
+      const byArea = matchesAreaQuery(store.mts2Items, area, (i) => i.area);
+      const list = filterMts2Items(byArea, {
+        whType,
+        stockFilter,
+        search,
+        sortBy,
+        masterKodeSet: store.masterKodeSet,
+      });
 
-      const total = list.length;
-      // Show newest entries first (sheets append chronologically at the bottom)
-      const items = list.slice(Math.max(0, total - limit)).reverse();
-      res.json({ total, items });
+      res.json({
+        total: list.length,
+        totalQty: round2(list.reduce((acc, i) => acc + i.lastQty, 0)),
+        areas: store.mts2Areas,
+        whTypes: store.mts2WhTypes,
+        items: list.slice(0, limit),
+      });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
   });
 
-  app.get('/api/mts2', async (req, res) => {
+  app.get('/api/pok', async (req, res) => {
     try {
       const { store } = await getStore(false);
-      const area = typeof req.query.area === 'string' ? req.query.area.trim() : '';
-      const whType = typeof req.query.whType === 'string' ? req.query.whType.trim() : '';
+      const area = typeof req.query.area === 'string' ? req.query.area.trim() : 'ALL';
+      const auditStatus =
+        typeof req.query.auditStatus === 'string' ? req.query.auditStatus.trim() : 'HANGING';
       const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
-      const onlyNonZero = req.query.onlyNonZero === '1';
-      const limit = Math.min(Number(req.query.limit) || 250, 1000);
+      const limit = Math.min(Number(req.query.limit) || 500, 2000);
 
-      let list = store.mts2Items;
-      if (area && area !== 'ALL') {
-        list = list.filter((i) => i.area.toLowerCase() === area.toLowerCase());
+      const areaFiltered = matchesAreaQuery(store.pokItems, area, (p) => p.cabang);
+      const analysis = analyzePokData(areaFiltered);
+
+      let list = areaFiltered;
+      if (auditStatus === 'HANGING') {
+        list = list.filter((p) => p.auditStatus !== 'clear');
+      } else if (auditStatus && auditStatus !== 'ALL') {
+        list = list.filter((p) => p.auditStatus === auditStatus);
       }
-      if (whType && whType !== 'ALL') {
-        list = list.filter((i) => i.whType === whType);
-      }
-      if (onlyNonZero) {
-        list = list.filter((i) => Math.abs(i.lastQty) >= 0.01);
-      }
+
       if (search) {
         list = list.filter(
-          (i) =>
-            i.searchKey.toLowerCase().includes(search) ||
-            i.name.toLowerCase().includes(search) ||
-            i.locator.toLowerCase().includes(search) ||
-            i.whGroup.toLowerCase().includes(search)
+          (p) =>
+            p.locator.toLowerCase().includes(search) ||
+            p.searchKey.toLowerCase().includes(search) ||
+            p.name.toLowerCase().includes(search) ||
+            p.docNo.toLowerCase().includes(search) ||
+            p.cabang.toLowerCase().includes(search) ||
+            (p.linkedImIpRouteNo ?? '').toLowerCase().includes(search) ||
+            (p.linkedImIpDriver ?? '').toLowerCase().includes(search)
         );
       }
 
       res.json({
         total: list.length,
-        areas: store.mts2Areas,
-        whTypes: store.mts2WhTypes,
+        analysis,
+        items: list.slice(0, limit),
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/pok-ledger', async (req, res) => {
+    try {
+      const { store } = await getStore(false);
+      const area = typeof req.query.area === 'string' ? req.query.area.trim() : 'ALL';
+      const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+      const limit = Math.min(Number(req.query.limit) || 300, 2000);
+
+      let list = matchesAreaQuery(store.pokLedgerItems, area, (i) => i.cabang);
+      if (search) {
+        list = list.filter(
+          (i) =>
+            i.locator.toLowerCase().includes(search) ||
+            i.searchKey.toLowerCase().includes(search) ||
+            i.name.toLowerCase().includes(search) ||
+            i.cabang.toLowerCase().includes(search)
+        );
+      }
+
+      res.json({
+        total: list.length,
+        totalQty: round2(list.reduce((acc, i) => acc + i.lastQty, 0)),
+        items: list.slice(0, limit),
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/im', async (req, res) => {
+    try {
+      const { store } = await getStore(false);
+      const kind = typeof req.query.kind === 'string' ? req.query.kind.trim().toLowerCase() : 'pengepokan';
+      const area = typeof req.query.area === 'string' ? req.query.area.trim() : 'ALL';
+      const routeStatus = typeof req.query.routeStatus === 'string' ? req.query.routeStatus.trim() : 'ALL';
+      const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+      const limit = Math.min(Number(req.query.limit) || 300, 1500);
+
+      let list = kind === 'reguler' ? store.imItems : store.imIpItems;
+      if (area && area !== 'ALL') {
+        list = list.filter(
+          (i) => areaMatchesFilter(i.branchTo, area) || areaMatchesFilter(i.branchFrom, area)
+        );
+      }
+      const summaryBeforeStatus = summarizeInventoryMove(list);
+
+      if (routeStatus && routeStatus !== 'ALL') {
+        list = list.filter((i) =>
+          routeStatus === 'Tanpa Route'
+            ? i.routeStatus === '-' || !i.routeStatus
+            : i.routeStatus.toLowerCase() === routeStatus.toLowerCase()
+        );
+      }
+      if (search) {
+        list = list.filter(
+          (i) =>
+            i.docNo.toLowerCase().includes(search) ||
+            i.productValue.toLowerCase().includes(search) ||
+            i.productName.toLowerCase().includes(search) ||
+            i.locatorFrom.toLowerCase().includes(search) ||
+            i.locatorTo.toLowerCase().includes(search) ||
+            i.routeNo.toLowerCase().includes(search) ||
+            i.routeDriver.toLowerCase().includes(search) ||
+            i.routeVehicle.toLowerCase().includes(search)
+        );
+      }
+
+      res.json({
+        total: list.length,
+        summary: summaryBeforeStatus,
         items: list.slice(0, limit),
       });
     } catch (err) {
@@ -510,16 +661,19 @@ async function startServer() {
   app.get('/api/outstanding', async (req, res) => {
     try {
       const { store } = await getStore(false);
-      const area = typeof req.query.area === 'string' ? req.query.area.trim() : '';
-      const status = typeof req.query.status === 'string' ? req.query.status.trim() : '';
-      const menu = typeof req.query.menu === 'string' ? req.query.menu.trim() : '';
+      const source = typeof req.query.source === 'string' ? req.query.source.trim().toLowerCase() : 'tarikan';
+      const area = typeof req.query.area === 'string' ? req.query.area.trim() : 'ALL';
+      const status = typeof req.query.status === 'string' ? req.query.status.trim() : 'ALL';
+      const menu = typeof req.query.menu === 'string' ? req.query.menu.trim() : 'ALL';
       const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
-      const limit = Math.min(Number(req.query.limit) || 250, 1000);
+      const limit = Math.min(Number(req.query.limit) || 300, 2000);
 
-      let list = store.outstandingDocs;
-      if (area && area !== 'ALL') {
-        list = list.filter((d) => d.area.toLowerCase() === area.toLowerCase());
+      let list = source === 'out1' ? store.out1Docs : store.tarikanDocs;
+      if (source === 'tarikan' && area && area !== 'ALL') {
+        list = matchesAreaQuery(list, area, (d) => d.area);
       }
+      const baseSummary = buildOutstandingSummary(list);
+
       if (status && status !== 'ALL') {
         list = list.filter((d) => d.status === status);
       }
@@ -536,7 +690,45 @@ async function startServer() {
         );
       }
 
-      const summary = buildOutstandingSummary(list);
+      res.json({
+        total: list.length,
+        summary: baseSummary,
+        items: list.slice(0, limit),
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/co', async (req, res) => {
+    try {
+      const { store } = await getStore(false);
+      const area = typeof req.query.area === 'string' ? req.query.area.trim() : 'ALL';
+      const stage = typeof req.query.stage === 'string' ? req.query.stage.trim().toUpperCase() : 'ALL';
+      const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+      const limit = Math.min(Number(req.query.limit) || 300, 1500);
+
+      let list = matchesAreaQuery(store.coItems, area, (c) => c.areaNormalized);
+      const summary = analyzeCoData(list);
+
+      if (stage === 'PENDING_POD') list = list.filter((c) => !c.isPodComplete);
+      else if (stage === 'SJ_COMPLETE') list = list.filter((c) => c.isSjComplete);
+      else if (stage === 'POD_COMPLETE') list = list.filter((c) => c.isPodComplete);
+      else if (stage === 'PENDING_FAKTUR') list = list.filter((c) => !c.isFakturReady);
+
+      if (search) {
+        list = list.filter(
+          (c) =>
+            c.salesOrder.toLowerCase().includes(search) ||
+            c.suratJalan.toLowerCase().includes(search) ||
+            c.businessPartner.toLowerCase().includes(search) ||
+            c.kodeBarang.toLowerCase().includes(search) ||
+            c.nama.toLowerCase().includes(search) ||
+            c.pic.toLowerCase().includes(search) ||
+            c.poNo.toLowerCase().includes(search)
+        );
+      }
+
       res.json({
         total: list.length,
         summary,
@@ -547,45 +739,68 @@ async function startServer() {
     }
   });
 
-  app.get('/api/pok', async (req, res) => {
+  app.get('/api/mmr', async (req, res) => {
     try {
       const { store } = await getStore(false);
-      const branch = typeof req.query.branch === 'string' ? req.query.branch.trim() : '';
-      const auditStatus =
-        typeof req.query.auditStatus === 'string' ? req.query.auditStatus.trim() : '';
+      const area = typeof req.query.area === 'string' ? req.query.area.trim() : 'ALL';
       const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
-      const limit = Math.min(Number(req.query.limit) || 500, 2000);
+      const limit = Math.min(Number(req.query.limit) || 300, 1500);
 
-      let branchFiltered = store.pokItems;
-      if (branch && branch !== 'ALL') {
-        branchFiltered = branchFiltered.filter(
-          (p) => p.cabang.toLowerCase() === branch.toLowerCase()
-        );
-      }
-
-      const analysis = analyzePokData(branchFiltered);
-
-      let list = branchFiltered;
-      if (auditStatus === 'HANGING') {
-        list = list.filter((p) => p.auditStatus !== 'clear');
-      } else if (auditStatus && auditStatus !== 'ALL') {
-        list = list.filter((p) => p.auditStatus === auditStatus);
-      }
-
+      let list = matchesAreaQuery(store.mmrItems, area, (m) => m.areaNormalized);
       if (search) {
         list = list.filter(
-          (p) =>
-            p.locator.toLowerCase().includes(search) ||
-            p.searchKey.toLowerCase().includes(search) ||
-            p.name.toLowerCase().includes(search) ||
-            p.docNo.toLowerCase().includes(search) ||
-            p.cabang.toLowerCase().includes(search)
+          (m) =>
+            m.mmrNo.toLowerCase().includes(search) ||
+            m.poNo.toLowerCase().includes(search) ||
+            m.businessPartner.toLowerCase().includes(search) ||
+            m.product.toLowerCase().includes(search) ||
+            m.locator.toLowerCase().includes(search)
         );
       }
 
       res.json({
         total: list.length,
-        analysis,
+        totalQuantity: round2(list.reduce((acc, m) => acc + m.quantity, 0)),
+        items: list.slice(0, limit),
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/master-produk', async (req, res) => {
+    try {
+      const { store } = await getStore(false);
+      const kategori = typeof req.query.kategori === 'string' ? req.query.kategori.trim() : 'ALL';
+      const stockPresence = typeof req.query.stockPresence === 'string' ? req.query.stockPresence.trim() : 'ALL';
+      const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+      const limit = Math.min(Number(req.query.limit) || 300, 2000);
+
+      const categories = Array.from(
+        new Set(store.masterProdukItems.map((m) => m.kategori).filter(Boolean))
+      ).sort();
+
+      let list = store.masterProdukItems;
+      if (kategori && kategori !== 'ALL') {
+        list = list.filter((m) => m.kategori === kategori);
+      }
+      if (stockPresence === 'IN_MTS2') {
+        list = list.filter((m) => m.hasSystemStock);
+      } else if (stockPresence === 'NOT_IN_MTS2') {
+        list = list.filter((m) => !m.hasSystemStock);
+      }
+      if (search) {
+        list = list.filter(
+          (m) =>
+            m.kodeProduk.toLowerCase().includes(search) ||
+            m.namaProduk.toLowerCase().includes(search) ||
+            m.kategori.toLowerCase().includes(search)
+        );
+      }
+
+      res.json({
+        total: list.length,
+        categories,
         items: list.slice(0, limit),
       });
     } catch (err) {
@@ -606,8 +821,8 @@ async function startServer() {
 
       const question =
         typeof req.body?.question === 'string' ? req.body.question.trim() : '';
-      const branchScope =
-        typeof req.body?.branch === 'string' ? req.body.branch.trim() : 'ALL';
+      const areaScope =
+        typeof req.body?.area === 'string' ? req.body.area.trim() : 'ALL';
       const historyRaw = Array.isArray(req.body?.history) ? req.body.history : [];
 
       if (!question) {
@@ -627,14 +842,14 @@ async function startServer() {
       });
 
       const systemInstruction = [
-        'Anda adalah Analis Inventori & Audit ERP StockWatch yang membantu tim operasional membaca data Google Sheets cabang dan tarikan Bot MTS2 / Tarikan / Update MTS POK.',
-        `Konteks filter cabang aktif saat ini: ${branchScope === 'ALL' ? 'Semua Cabang (11 cabang)' : branchScope}.`,
-        `Periode MTS2: ${store.botInfo.mts2Period || '-'}, Terakhir ditarik MTS2: ${store.botInfo.mts2PulledAt || '-'}, OUT1: ${store.botInfo.lastUpdatedOut1 || '-'}.`,
+        'Anda adalah Analis Operasional & Inventori ERP StockWatch yang mengolah seluruh data dari satu workbook Google Sheets terpusat.',
+        `Sheet aktif di workbook: Info, MTS2 (${store.mts2Items.length} baris), Data (${store.pokLedgerItems.length} baris ledger), Update MTS POK (${store.pokItems.length} baris), IM_IP (${store.imIpItems.length} baris), IM (${store.imItems.length} baris), Tarikan (${store.tarikanDocs.length} dokumen), OUT1 (${store.out1Docs.length} dokumen), CO (${store.coItems.length} baris), MMR_iDempiere (${store.mmrItems.length} baris), dan Master_Produk (${store.masterProdukItems.length} SKU).`,
+        `Konteks filter Area aktif saat ini: ${areaScope === 'ALL' ? 'Semua Area' : areaScope}.`,
+        `Info Update Terbaru: ${store.botInfo.lastUpdated || '-'} · Periode MTS2: ${store.botInfo.mts2Period || '-'} · Rentang CO: ${store.botInfo.coDateRange || '-'}.`,
         'Aturan penting:',
-        '1. Selalu gunakan tool yang tersedia (query_reconciliation, query_branch_health, query_pok, query_outstanding_docs, query_transactions) untuk mengambil angka dan baris aktual sebelum menjawab. Jangan pernah mengarang angka atau SKU.',
-        '2. Kolom MTS2 pada rekonsiliasi utama hanya membandingkan item yang diinput cabang (source="INPUT_ONLY"). Item yang tercatat di MTS2 tetapi belum ada di inputan cabang berada di source="MTS2_ONLY" (Yang Tidak Ada di Inputan).',
-        '3. Locator AMT-KRW, AMT-JKT*, dan AMT-SMG* sudah dikecualikan dari kategori Accessories (INPUT) dan hanya dipantau di Raw Material (INPUT RM) jika ada.',
-        '4. Jawab dalam Bahasa Indonesia yang ringkas, terstruktur (poin bernomor / bullet), sebutkan angka konkret serta temuan akar masalah dan saran tindak lanjut operasional. Data tabel dari hasil query Anda akan otomatis ditampilkan ke pengguna di bawah jawaban Anda, jadi sebutkan jika data lengkapnya tersaji di tabel hasil.',
+        '1. Selalu gunakan tool yang tersedia (query_area_overview, query_mts2, query_pok, query_pok_ledger, query_inventory_move, query_outstanding, query_co, query_mmr, query_master_produk) untuk mengambil data aktual sebelum menjawab. Jangan pernah mengarang angka atau SKU.',
+        '2. Jika pengguna bertanya tentang stok POK menggantung, manfaatkan juga kolom linkedImIpRouteNo / linkedImIpDriver hasil cross-reference antara Update MTS POK dan IM_IP.',
+        '3. Jawab dalam Bahasa Indonesia yang ringkas, terstruktur (poin bernomor / bullet), sebutkan angka konkret, temuan lintas sheet, serta saran tindak lanjut operasional. Tabel hasil dari tool yang dipanggil akan otomatis ditampilkan di bawah jawaban Anda.',
       ].join('\n');
 
       const contents: Content[] = [];
@@ -656,8 +871,8 @@ async function startServer() {
         parts: [
           {
             text:
-              branchScope !== 'ALL'
-                ? `[Filter Cabang Aktif: ${branchScope}] ${question}`
+              areaScope !== 'ALL'
+                ? `[Filter Area Aktif: ${areaScope}] ${question}`
                 : question,
           },
         ],
@@ -750,8 +965,8 @@ async function startServer() {
       if (!finalAnswer) {
         finalAnswer =
           datasets.length > 0
-            ? 'Data yang Anda minta telah berhasil ditarik dan ditampilkan pada tabel di bawah ini.'
-            : 'Tidak ada ringkasan teks yang dihasilkan untuk pertanyaan tersebut. Coba perjelas filter cabang, kategori, atau kata kunci yang dicari.';
+            ? 'Data yang Anda minta telah berhasil ditarik dari workbook Google Sheets dan ditampilkan pada tabel di bawah ini.'
+            : 'Tidak ada ringkasan teks yang dihasilkan untuk pertanyaan tersebut. Coba perjelas filter area, sheet, atau kata kunci yang dicari.';
       }
 
       const payload: AiAnalyzeResponse = {
@@ -800,7 +1015,6 @@ async function startServer() {
   const PORT = 3000;
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`StockWatch ERP Monitor running on http://localhost:${PORT}`);
-    // Pre-warm cache in background without blocking startup
     getStore(false).catch((err) => {
       console.error('Background warm-up failed:', err);
     });
